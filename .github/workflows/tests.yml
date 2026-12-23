@@ -1,0 +1,23 @@
+name: Build and test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  ctest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install LLVM 20 and CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang-20 llvm-20-dev
+      - name: Configure and build
+        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++-20 -DLLVM_DIR=/usr/lib/llvm-20/lib/cmake/llvm && cmake --build build --parallel
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
