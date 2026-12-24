@@ -172,7 +172,7 @@ std::vector<unsigned> argumentOffsets(const std::vector<std::string>& argTypes) 
 
 static Bytes singleElf(const std::string& name, const Bytes& code,
     const std::vector<std::string>& argTypes,
-    const std::vector<std::pair<std::string, Bytes>>& helpers, bool relocatable, const Bytes& pool, bool cube, uint32_t argSize) {
+    const std::vector<std::pair<std::string, Bytes>>& helpers, bool relocatable, const Bytes& pool, bool cube, uint32_t argSize, uint32_t stackSize = 0, uint32_t schedMode = 0) {
     validateFunction(name, code);
     if (cube && !helpers.empty())
         throw std::invalid_argument("cube-only kernels cannot contain vector helpers");
@@ -198,7 +198,8 @@ static Bytes singleElf(const std::string& name, const Bytes& code,
     meta.note(12, {helpers.empty() ? 1u : 2u});
     meta.note(7, {helpers.empty() ? 0u : ubReservedBytes});
     // dav-c310 Cube references reserve 384 bytes of scalar stack.
-    meta.note(8, {cube ? 384u : 0u}); meta.note(9, {0}); meta.note(10, {0});
+    meta.note(8, {std::max(cube ? 384u : 0u, stackSize)}); meta.note(9, {0}); meta.note(10, {0});
+    if (schedMode != 0) meta.note(18, {schedMode});
 
     struct Function { std::string name; size_t offset, size; };
     std::vector<Function> functions;
@@ -266,8 +267,8 @@ static Bytes singleElf(const std::string& name, const Bytes& code,
 
 Bytes emitElf(const std::string& name, const Bytes& code, const std::vector<std::string>& argTypes,
               const std::vector<std::pair<std::string, Bytes>>& helpers, bool relocatable,
-              const Bytes& pool, bool cube) {
-    return singleElf(name,code,argTypes,helpers,relocatable,pool,cube,0);
+              const Bytes& pool, bool cube, uint32_t stackSize, uint32_t schedMode) {
+    return singleElf(name,code,argTypes,helpers,relocatable,pool,cube,0,stackSize,schedMode);
 }
 
 namespace {
@@ -306,7 +307,7 @@ Part readPart(const Bytes& b, const std::string& name, bool cube) {
     auto [meta,mlen]=section(3);
     auto [syms,slen]=section(4);
     auto [str,strlen]=section(6);
-    check(span && !(span%8) && alen==4 && mlen==40 && slen>=3*Sym && !(slen%Sym));
+    check(span && !(span%8) && alen==4 && (mlen==40 || mlen==48) && slen>=3*Sym && !(slen%Sym));
     const auto args=checked32(field(arg,4));
     check(!(args%8));
     auto size=field(syms+slen-2*Sym+16,8);
@@ -330,7 +331,14 @@ Part readPart(const Bytes& b, const std::string& name, bool cube) {
         part.locals.push_back({local,off,len});
         end=off+len;
     }
-    check(singleElf(name,slice(text,size),{},helpers,false,pool,cube,args)==b);
+    const auto stackSize = checked32(field(meta + 20, 4));
+    uint32_t schedMode = 0;
+    if (mlen == 48) {
+        check(field(meta + 40, 4) == 0x00040012u);
+        schedMode = checked32(field(meta + 44, 4));
+        check(schedMode != 0);
+    }
+    check(singleElf(name,slice(text,size),{},helpers,false,pool,cube,args,stackSize,schedMode)==b);
     return part;
 }
 } // namespace

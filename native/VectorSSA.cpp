@@ -1,14 +1,22 @@
 #include "UBLayout.h"
 #include "VectorSSA.h"
+#include "VectorSchedule.h"
 #include "ShortBF16.h"
 
 #include "Isa.h"
 
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 
 #include <algorithm>
 #include <array>
@@ -17,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace a5 {
 namespace {
@@ -194,140 +203,6 @@ struct TraceInst {
   std::vector<int64_t> fields;
 };
 
-// Post-RA dependence-respecting list scheduler for a single VLOOPV2 body.
-// Preserves all intra-iteration RAW/WAR/WAW register edges and all store/memory
-// ordering edges so every iteration has identical semantics.
-std::vector<uint8_t> scheduleLoopBody(const std::vector<uint8_t>& code,
-                                      size_t baseIdx, unsigned span,
-                                      const std::vector<TraceInst>& trace) {
-  struct Node {
-    uint64_t vRead = 0, vWrite = 0;
-    uint32_t pRead = 0, pWrite = 0;
-    std::vector<int> sRead, sWrite;
-    bool isLoad = false, isStore = false;
-    int latency = 4;
-  };
-  std::vector<Node> nodes(span);
-  for (unsigned i = 0; i < span; ++i) {
-    const auto& t = trace[baseIdx + i];
-    const auto& op = t.op;
-    const auto& f = t.fields;
-    Node& nd = nodes[i];
-    auto addV = [](uint64_t& m, int64_t r) { if (r >= 0 && r < 64) m |= (1ULL << r); };
-    auto addP = [](uint32_t& m, int64_t r) { if (r >= 0 && r < 32) m |= (1U << r); };
-    if (op == "VLDI" && f.size() >= 5) {
-      addV(nd.vWrite, f[0]);
-      if (f[3] == 19 || f[3] == 1) addV(nd.vWrite, f[0] + 1);
-      nd.sRead.push_back(static_cast<int>(f[1]));
-      if (f[4] != 0) nd.sWrite.push_back(static_cast<int>(f[1]));
-      nd.isLoad = true;
-      nd.latency = 6;
-    } else if (op == "VSTI" && f.size() >= 5) {
-      addV(nd.vRead, f[0]);
-      if (f[4] == 19 || f[4] == 1) addV(nd.vRead, f[0] + 1);
-      addP(nd.pRead, f[3]);
-      nd.sRead.push_back(static_cast<int>(f[1]));
-      if (f.size() >= 6 && f[5] != 0) nd.sWrite.push_back(static_cast<int>(f[1]));
-      nd.isStore = true;
-      nd.latency = 2;
-    } else if ((op == "VEXP" || op == "VLN" || op == "VSQRT" || op == "VABS" ||
-                op == "VCVT_F32_BF16" || op == "VCVT_BF16_F32" ||
-                op == "VCVT_F32_F16" || op == "VCVT_F16_F32" ||
-                op == "VCVTFI_F32_S32" || op == "VCVTIF_S32_F32") && f.size() >= 3) {
-      addV(nd.vWrite, f[0]);
-      addV(nd.vRead, f[1]);
-      addP(nd.pRead, f[2]);
-      nd.latency = (op == "VEXP" || op == "VLN" || op == "VSQRT") ? 12 : 4;
-    } else if ((op == "VADD" || op == "VSUB" || op == "VMUL" || op == "VDIV" ||
-                op == "VMAX" || op == "VMIN") && f.size() >= 4) {
-      addV(nd.vWrite, f[0]);
-      addV(nd.vRead, f[1]);
-      addV(nd.vRead, f[2]);
-      addP(nd.pRead, f[3]);
-      nd.latency = (op == "VDIV") ? 12 : 4;
-    } else if ((op == "VADDS" || op == "VSUBS" || op == "VMULS" ||
-                op == "VMAXS" || op == "VMINS") && f.size() >= 4) {
-      addV(nd.vWrite, f[0]);
-      addV(nd.vRead, f[1]);
-      nd.sRead.push_back(static_cast<int>(f[2]));
-      addP(nd.pRead, f[3]);
-      nd.latency = 4;
-    } else {
-      return {};
-    }
-  }
-
-  auto overlapS = [](const std::vector<int>& a, const std::vector<int>& b) {
-    for (int x : a) for (int y : b) if (x == y) return true;
-    return false;
-  };
-  std::vector<std::vector<std::pair<unsigned, int>>> adj(span);
-  std::vector<unsigned> inDeg(span, 0);
-  for (unsigned i = 0; i < span; ++i) {
-    for (unsigned j = i + 1; j < span; ++j) {
-      bool raw = (nodes[i].vWrite & nodes[j].vRead) ||
-                 (nodes[i].pWrite & nodes[j].pRead) ||
-                 overlapS(nodes[i].sWrite, nodes[j].sRead);
-      bool war = (nodes[i].vRead & nodes[j].vWrite) ||
-                 (nodes[i].pRead & nodes[j].pWrite) ||
-                 overlapS(nodes[i].sRead, nodes[j].sWrite);
-      bool waw = (nodes[i].vWrite & nodes[j].vWrite) ||
-                 (nodes[i].pWrite & nodes[j].pWrite) ||
-                 overlapS(nodes[i].sWrite, nodes[j].sWrite);
-      bool mem = (nodes[i].isStore && (nodes[j].isStore || nodes[j].isLoad)) ||
-                 (nodes[i].isLoad && nodes[j].isStore);
-      if (raw || war || waw || mem) {
-        int w = raw ? nodes[i].latency : 1;
-        adj[i].push_back({j, w});
-        ++inDeg[j];
-      }
-    }
-  }
-
-  std::vector<int> height(span, 0);
-  for (int i = static_cast<int>(span) - 1; i >= 0; --i) {
-    int h = nodes[i].latency;
-    for (auto [j, w] : adj[i]) h = std::max(h, w + height[j]);
-    height[i] = h;
-  }
-
-  std::vector<int> readyCycle(span, 0);
-  std::vector<bool> done(span, false);
-  std::vector<unsigned> order;
-  order.reserve(span);
-  int cycle = 0;
-  for (unsigned step = 0; step < span; ++step) {
-    unsigned best = span;
-    int bestStart = 0;
-    for (unsigned i = 0; i < span; ++i) {
-      if (done[i] || inDeg[i] != 0) continue;
-      int st = std::max(cycle, readyCycle[i]);
-      if (best == span || st < bestStart ||
-          (st == bestStart && (height[i] > height[best] ||
-                               (height[i] == height[best] && i < best)))) {
-        best = i;
-        bestStart = st;
-      }
-    }
-    if (best == span) return {};
-    done[best] = true;
-    order.push_back(best);
-    cycle = bestStart + 1;
-    for (auto [j, w] : adj[best]) {
-      readyCycle[j] = std::max(readyCycle[j], bestStart + w);
-      --inDeg[j];
-    }
-  }
-
-  std::vector<uint8_t> out;
-  out.reserve(4 * span);
-  for (unsigned idx : order) {
-    size_t off = (baseIdx + idx) * 4;
-    out.insert(out.end(), code.begin() + off, code.begin() + off + 4);
-  }
-  return out;
-}
-
 // A post-indexed trace has no control transfers and reserves the trip register.
 // Fold only exact runs of identical encoded instructions. Consequently
 // expanding each VLOOPV2 reproduces the entire trace, including register
@@ -356,13 +231,11 @@ std::vector<uint8_t> foldRuns(const std::vector<uint8_t>& code, unsigned trip,
       add("SMOVI",{trip,reps});
       add("VLOOPV2",{64+2*trip,span,1,1});
       if (trace && span >= 6 && trace->size() == code.size() / 4) {
-        size_t baseIdx = static_cast<size_t>(at - code.begin()) / 4;
-        auto sched = scheduleLoopBody(code, baseIdx, span, *trace);
-        if (sched.size() == 4 * span) {
-          result.insert(result.end(), sched.begin(), sched.end());
-          at += 4*span*reps;
-          continue;
-        }
+        std::vector<uint8_t> body(at, at + 4 * span);
+        scheduleVectorLoopBody(body);
+        result.insert(result.end(), body.begin(), body.end());
+        at += 4*span*reps;
+        continue;
       }
     }
     result.insert(result.end(),at,at+4*span);
@@ -401,6 +274,7 @@ class Selector {
   std::unordered_map<Value, int> scalarRegs;
   std::unordered_map<uint32_t, int> literalRegs;
   std::unordered_map<Value, uint32_t> upperBounds;
+  std::unordered_map<Value, uint32_t> constBroadcasts;
   // For lane i, a zero-based VCI followed by logical right shifts is i >> k.
   std::unordered_map<Value, unsigned> laneShifts;
   struct Store {
@@ -408,6 +282,7 @@ class Selector {
     bool fullFloat = false, reloaded = false;
   };
   std::vector<Store> stored;
+  bool hadStore = false;
   // Only forward full, disjoint FP32 stores observed by a successful first
   // selection. The absolute UB offsets include both GEP and intrinsic offsets.
   // A fresh selector replays the exact same argument binding with longer
@@ -875,12 +750,20 @@ class Selector {
       if (!busy.test(reg) && (!pair || (!(reg&1) && !busy.test(reg+1)))) return reg;
     // A cached static predicate can be recreated at its next use. Leave
     // live comparisons and this instruction's governing register untouched.
+    for (const auto& entry : predicates)
+      if (entry.second!=pinned) busy.reset(entry.second);
     if (pair) {
-      for (const auto& entry : predicates)
-        if (entry.second!=pinned) busy.reset(entry.second);
       for (int reg=2; reg<=6; reg+=2) if (!busy.test(reg) && !busy.test(reg+1)) {
         for (auto it=predicates.begin();it!=predicates.end();) {
           if (it->second==reg || it->second==reg+1) it=predicates.erase(it);
+          else ++it;
+        }
+        return reg;
+      }
+    } else {
+      for (int reg=1; reg<=7; ++reg) if (!busy.test(reg)) {
+        for (auto it=predicates.begin();it!=predicates.end();) {
+          if (it->second==reg) it=predicates.erase(it);
           else ++it;
         }
         return reg;
@@ -889,7 +772,7 @@ class Selector {
     throw std::invalid_argument("VF SSA: predicate register exhaustion");
   }
 
-  Predicate active(Value mask, int width, bool finalStore = false) {
+  Predicate active(Value mask, int width, bool finalStore = false, int pinned = -1) {
     auto it = masks.find(mask);
     check(it != masks.end() && it->second.width == width, "incompatible mask");
     int count = it->second.count;
@@ -897,7 +780,7 @@ class Selector {
     auto pg = predicates.find(key);
     if (pg != predicates.end()) return {count, pg->second};
     // At the final scalar store P1 can be overwritten even if previously used.
-    int reg = finalStore ? 1 : nextPredicate();
+    int reg = finalStore ? 1 : nextPredicate(false, pinned);
     if (it->second.pattern >= 0) emit("PSET", {reg, it->second.pattern, width});
     else if (count == (256 >> width)) emit("PSET", {reg, 0, width});
     else if (count == 1 && width == 2) emit("PSET", {reg, 1, width});
@@ -997,7 +880,7 @@ class Selector {
     else if (delta) {
       int low=uint32_t(delta)&0xffff;
       emit("SMOVI",{21,low>=32768 ? low-65536 : low});
-      if (delta<-32768 || delta>=32768) emit("SMOVK",{21,uint32_t(delta)>>16,1});
+      if ((uint32_t(delta)>>16)!=0) emit("SMOVK",{21,uint32_t(delta)>>16,1});
       emit("SADD_B32",{20,104,106});
     }
     return 52;
@@ -1331,7 +1214,7 @@ public:
       } else throw std::invalid_argument("VF SSA: unsupported instruction");
     }
     check(!streams[0].init && !streams[1].init, "missing output stream flush");
-    check(!stored.empty(), "missing vector store");
+    check(!stored.empty() || hadStore, "missing vector store");
     if (options.reuseWidened && widens.valid && !widens.aliases.empty()) {
       // Include writes before, between and after the two loads. This
       // excludes every read/write alias, even an inactive trailing lane.
@@ -1825,7 +1708,7 @@ void Selector::call(const llvm::CallInst& inst) {
             }
           } else if (geWord) {
             check(inst.getType()==pred,"invalid guarded compare");
-            int pd=nextPredicate();
+            int pd=nextPredicate(false,p.reg);
             emit("VCMP_GE_U32",{pd,x,y,p.reg});
             comparisons.emplace(&inst,Predicate{64,pd});
             predicateUses.emplace(&inst,inst.getNumUses());
@@ -1881,24 +1764,40 @@ void Selector::call(const llvm::CallInst& inst) {
       pd=it->second.reg;
       valid=std::min(valid,it->second.count);
       carries.erase(it);
-    } else pd=nextPredicate();
+    } else pd=nextPredicate(false,p.reg);
     check(valid>0,"inactive carry input");
     write(result[0],s32,valid,withCarry ? "VADDCS" : "VADDC",{x.reg,y.reg,p.reg,pd});
     if (result[1]) carries.emplace(result[1],Predicate{valid,pd});
     return;
   }
-  if (op=="pset.b32") {
+  if (op == "mem.bar.vv.all") {
+    arity(0);
+    check(inst.getType()->isVoidTy(), "invalid vector memory barrier");
+    emit("SMEM_BAR_VV_ALL", {});
+    if (!stored.empty()) hadStore = true;
+    stored.clear();
+    reloads.valid = false;
+    widens.valid = false;
+    return;
+  }
+  if (op=="pset.b32" || op=="pset.b16" || op=="pset.b8") {
     arity(1);
+    int width = op=="pset.b32" ? 2 : op=="pset.b16" ? 1 : 0;
     auto pattern=imm(0);
-    check(inst.getType()==pred && pattern<=7,"invalid word PSET");
-    int count=!pattern ? 64 : pattern<=4 ? int(pattern) : 1<<(pattern-2);
-    masks.emplace(&inst,Mask{count,2,pattern==1,int(pattern)});
+    int maxLanes = 256 >> width;
+    bool validPat = pattern<=7 || pattern==12 ||
+                    (pattern==8 && width<=1) ||
+                    (pattern==9 && width==0);
+    check(inst.getType()==pred && validPat,"invalid PSET");
+    int count = pattern==0 ? maxLanes : pattern==12 ? maxLanes/2 :
+                pattern<=4 ? int(pattern) : 1<<(pattern-2);
+    masks.emplace(&inst,Mask{count,width,pattern==1 && width==2,int(pattern)});
     return;
   }
   if (op=="pnot.z") {
     arity(2);
     if (masks.count(arg(0))) {
-      auto a=active(arg(0),2), p=active(arg(1),2);
+      auto a=active(arg(0),2), p=active(arg(1),2,false,a.reg);
       check(inst.getType()==pred && a.count<64 && p.count==64,"invalid suffix predicate");
       // 04 permits PNOT in place. Drop the cached prefix before
       // repurposing its physical predicate, so another use rematerializes it.
@@ -1915,7 +1814,7 @@ void Selector::call(const llvm::CallInst& inst) {
     int width=masks.at(arg(1)).width;
     auto p=active(arg(1),width);
     check(x.count==(256>>width) && p.count==x.count, "incompatible PNOT lanes");
-    int pd=nextPredicate();
+    int pd=nextPredicate(false,p.reg);
     emit("PNOT",{pd,x.reg,p.reg});
     inversePred[&inst]=canonical(arg(0));
     --predicateUses.at(arg(0));
@@ -1931,7 +1830,7 @@ void Selector::call(const llvm::CallInst& inst) {
     auto a=comparisons.at(arg(0)), b=comparisons.at(arg(1));
     check(a.count==p.count && b.count==p.count && !wordScopes.count(arg(0)) &&
           !wordScopes.count(arg(1)),"incompatible predicate widths");
-    int pd=nextPredicate();
+    int pd=nextPredicate(false,p.reg);
     emit("PAND",{pd,a.reg,b.reg,p.reg});
     --predicateUses.at(arg(0));
     --predicateUses.at(arg(1));
@@ -1943,7 +1842,7 @@ void Selector::call(const llvm::CallInst& inst) {
     arity(2);
     int width = op == "pge.b32" ? 2 : op == "pge.b16" ? 1 : 0;
     auto pattern = imm(0);
-    check(inst.getType() == pred && imm(1) == 0 && (pattern <= 7 || pattern == 12 || (width == 0 && pattern == 8)),
+    check(inst.getType() == pred && imm(1) == 0 && (pattern <= 7 || pattern == 12 || (width <= 1 && pattern == 8)),
           "unsupported PGE pattern");
     // PSET describes a lane prefix. Pattern 12 is half a register, so
     // its length depends on the element width, unlike fixed VL patterns.
@@ -1965,13 +1864,16 @@ void Selector::call(const llvm::CallInst& inst) {
     partial.emplace(&inst, std::make_pair(Mask{length, width, false}, count - length));
     return;
   }
-  if (op == "vci.v64i32") {
+  if (op == "vci.v64i32" || op == "vci.v64f32") {
     arity(2);
     check(imm(1) == 0, "only ascending VCI is supported");
-    auto start = imm(0);
-    if (!start) laneShifts.emplace(&inst,0);
-    if (start <= UINT32_MAX - 63) upperBounds.emplace(&inst,start+63);
-    write(&inst,s32,64,"VCI_I32",{scalar(0,s32),0});
+    bool fp = op == "vci.v64f32";
+    if (!fp) {
+      auto start = imm(0);
+      if (!start) laneShifts.emplace(&inst,0);
+      if (start <= UINT32_MAX - 63) upperBounds.emplace(&inst,start+63);
+    }
+    write(&inst, fp ? f32 : s32, 64, fp ? "VCI_F32" : "VCI_I32", {scalar(0, fp ? f32 : s32), 0});
     return;
   }
   if (op == "vcgmax.s.x.v64f32") {
@@ -2054,7 +1956,7 @@ void Selector::call(const llvm::CallInst& inst) {
     auto data = read(arg(0),ty);
     auto index = read(arg(1),s32);
     int defined = index.valid;
-    if (bound(arg(1)) >= unsigned(data.valid)) {
+    if (data.valid < 64 && bound(arg(1)) >= unsigned(data.valid)) {
       auto shift = laneShifts.find(arg(1));
       check(shift != laneShifts.end(), "unbounded register gather index");
       defined = std::min(defined,data.valid << std::min(shift->second,6u));
@@ -2065,11 +1967,37 @@ void Selector::call(const llvm::CallInst& inst) {
   if (op == "vpack.x.v64i32" || op == "vpack.x.v128i16") {
     arity(2);
     bool word = op == "vpack.x.v64i32";
-    auto x = read(arg(0), word ? s32 : s16);
     auto half = imm(1);
     check(half <= 1, "invalid pack half");
+    int expectedPart = -1;
+    if (word && half == 0) {
+      auto it = vectors.find(arg(0));
+      if (it != vectors.end() && it->second.part == byteInWord) expectedPart = byteInWord;
+    }
+    auto x = read(arg(0), word ? s32 : s16, expectedPart);
     // Only the low half of the destination contains packed elements.
     write(&inst,word ? s16 : s8,x.valid,word ? "VPACK_B32" : "VPACK_B16",{x.reg,half});
+    return;
+  }
+  if (op == "chistv2.m") {
+    arity(4);
+    check(inst.getType() == s16, "invalid histogram result");
+    auto acc = read(arg(0), s16);
+    auto data = read(arg(1), s8);
+    auto p = active(arg(2), 0);
+    auto bin = imm(3);
+    check(bin <= 1, "invalid histogram bin");
+    check(acc.valid == 128 && data.valid >= p.count, "inactive histogram operand");
+    auto busy = liveRegisters();
+    auto copyBusy = busy;
+    copyBusy.set(data.reg);
+    int dst = acc.reg;
+    if (busy.test(dst)) {
+      dst = freeRegister(copyBusy);
+      emit("VMOV", {dst, acc.reg});
+    }
+    emit("CHISTV2", {dst, data.reg, p.reg, bin});
+    vectors.emplace(&inst, Vec{dst, 128, false, inst.getNumUses()});
     return;
   }
   if (op == "vdups.z.v256i8") {
@@ -2154,7 +2082,7 @@ void Selector::call(const llvm::CallInst& inst) {
     auto x = read(arg(0),s8), y = read(arg(1),s8);
     auto p = active(arg(2),0);
     check(inst.getType()==pred && std::min(x.valid,y.valid)>=p.count,"invalid byte comparison");
-    int pd = nextPredicate();
+    int pd = nextPredicate(false,p.reg);
     emit("VCMP_NE_I8",{pd,x.reg,y.reg,p.reg});
     comparisons.emplace(&inst,Predicate{256,pd});
     predicateUses.emplace(&inst,inst.getNumUses());
@@ -2166,7 +2094,7 @@ void Selector::call(const llvm::CallInst& inst) {
     auto p = active(arg(2),2);
     check(inst.getType()==pred && p.count==64 && x.part==0 && y.part==0 &&
           x.valid==64 && y.valid==64, "expected unpacked byte comparison");
-    int pd = nextPredicate();
+    int pd = nextPredicate(false,p.reg);
     emit("VCMP_NE_I8",{pd,x.reg,y.reg,p.reg});
     comparisons.emplace(&inst,Predicate{64,pd});
     predicateUses.emplace(&inst,inst.getNumUses());
@@ -2237,7 +2165,10 @@ void Selector::call(const llvm::CallInst& inst) {
   if (op == "vbr.v64f32" || op == "vbr.v64i32" || op=="vbr.signed.v64i32") {
     arity(1);
     auto ty = op == "vbr.v64f32" ? f32 : s32;
-    if (ty == s32 && !scalarRegs.count(arg(0))) upperBounds.emplace(&inst,imm(0));
+    if (ty == s32 && !scalarRegs.count(arg(0))) {
+      upperBounds.emplace(&inst, imm(0));
+      constBroadcasts.emplace(&inst, imm(0));
+    }
     if (options.reuseBroadcasts && !sequential) {
       BroadcastVal key;
       if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(arg(0))) {
@@ -2267,16 +2198,40 @@ void Selector::call(const llvm::CallInst& inst) {
     auto x=read(arg(0),s32);
     auto p=active(arg(1),2);
     check(p.count==64 && x.valid==64,"reduction requires a full vector");
+    if (bound(arg(0)) < UINT32_MAX) upperBounds.emplace(&inst, bound(arg(0)));
     write(&inst,s32,1,"VCMIN_I32",{x.reg,p.reg},true);
     return;
   }
-  if (op == "vcadd.s.x.v64f32.v64f32" || op == "vcmax.s.x.v64f32") {
+  if (op == "vcadd.s.x.v64f32.v64f32" || op == "vcmax.s.x.v64f32" || op == "vcmin.s.x.v64f32") {
     arity(2);
     auto x = read(arg(0), f32);
     auto p = active(arg(1), 2);
     check(p.count == 64 && x.valid == 64, "reduction requires a full vector");
-    write(&inst, f32, 1, op == "vcmax.s.x.v64f32" ? "VCMAX" : "VCADD",
-          {x.reg, p.reg}, true);
+    const char* opc = op == "vcmax.s.x.v64f32" ? "VCMAX" :
+                      op == "vcmin.s.x.v64f32" ? "VCMIN_F32" : "VCADD";
+    write(&inst, f32, 1, opc, {x.reg, p.reg}, true);
+    return;
+  }
+  if (op == "vcvtff.f322f8e4m3.x" || op == "vcvtff.f322f8e5m2.x" ||
+      op == "vcvtff.f8e4m32f32.x" || op == "vcvtff.f8e5m22f32.x") {
+    bool narrow = op == "vcvtff.f322f8e4m3.x" || op == "vcvtff.f322f8e5m2.x";
+    bool e4m3 = op == "vcvtff.f322f8e4m3.x" || op == "vcvtff.f8e4m32f32.x";
+    arity(narrow ? 5 : 3);
+    auto round = narrow ? imm(2) : 0u;
+    auto sat = narrow ? imm(3) : 0u;
+    auto part = imm(narrow ? 4 : 2);
+    check(round <= 4 && sat <= 1 && part <= 3, "invalid FP8 conversion mode");
+    auto x = read(arg(0), narrow ? f32 : s8, narrow ? -1 : int(part));
+    auto p = active(arg(1), 2);
+    check(x.valid >= p.count, "inactive conversion operand");
+    auto opcode = e4m3 ? (narrow ? "VCVT_F32_E4M3" : "VCVT_E4M3_F32")
+                       : (narrow ? "VCVT_F32_E5M2" : "VCVT_E5M2_F32");
+    if (narrow) {
+      write(&inst, s8, p.count, opcode, {x.reg, p.reg, round, sat, part});
+      vectors.at(&inst).part = int(part);
+    } else {
+      write(&inst, f32, p.count, opcode, {x.reg, p.reg, part});
+    }
     return;
   }
   bool bfloat = op == "vcvtff.f322bf16.x" || op == "vcvtff.bf162f32.x";
@@ -2343,18 +2298,36 @@ void Selector::call(const llvm::CallInst& inst) {
     stored.push_back({a.start, a.start + extent});
     return;
   }
-  if (op == "vgather2.v300.v64s32" || op == "vgather2.v300.v128s16") {
+  if (op == "vgather2.v300.v64s32" || op == "vgather2.v300.v64u32" ||
+      op == "vgather2.v300.v64f32" || op == "vgather2.v300.v128s16") {
     arity(3);
     bool half = op == "vgather2.v300.v128s16";
-    auto type = half ? s16 : s32;
+    auto indexType = half ? s16 : s32;
+    auto resultType = op == "vgather2.v300.v64f32" ? f32 : indexType;
     uint32_t bytes = half ? 2 : 4;
-    auto indices = read(arg(1), type);
+    auto indices = read(arg(1), indexType);
     auto p = active(arg(2), half ? 1 : 2);
     check(indices.valid >= p.count, "inactive gather index");
     uint32_t last = bound(arg(1));
-    check(last < ubSize / bytes, "unbounded gather index");
-    auto a = access(arg(0), bytes * (last + 1));
-    write(&inst, type, p.count, half ? "VGATHER2_B16" : "VGATHER2_B32", {a.slot, indices.reg, p.reg});
+    bool dynamicScalarBroadcast = false;
+    if (last >= ubSize / bytes) {
+      if (auto* idxCall = llvm::dyn_cast<llvm::CallInst>(arg(1))) {
+        if (auto* cf = idxCall->getCalledFunction()) {
+          auto cname = cf->getName();
+          if (cname == "llvm.hivm.vdups.z.v64i32" || cname == "llvm.hivm.vbr.v64i32" ||
+              cname == "llvm.hivm.vbr.signed.v64i32")
+            dynamicScalarBroadcast = true;
+        }
+      }
+    }
+    check(last < ubSize / bytes || dynamicScalarBroadcast, "unbounded gather index");
+    uint32_t extent = last < ubSize / bytes ? bytes * (last + 1) : bytes;
+    if (dynamicScalarBroadcast && orderedStores < stored.size()) {
+      emit("SMEM_BAR_VST_VLD");
+      orderedStores = stored.size();
+    }
+    auto a = access(arg(0), extent);
+    write(&inst, resultType, p.count, half ? "VGATHER2_B16" : "VGATHER2_B32", {a.slot, indices.reg, p.reg});
     return;
   }
   if (op == "vcvtif.s322f32.x" || op == "vcvtfi.f322s32.x") {
@@ -2371,7 +2344,33 @@ void Selector::call(const llvm::CallInst& inst) {
       write(&inst, f32, p.count, "VCVTIF_S32_F32", {x.reg, p.reg, round});
     return;
   }
-  if (op == "vshrs.u.x.v64i32" || op == "vshls.u.x.v64i32" || op=="vshrs.s.x.v64i32") {
+  if (op == "vshrs.u.x.v256i8" || op == "vshls.u.x.v256i8" ||
+      op == "vshrs.s.x.v256i8" || op == "vshls.s.x.v256i8") {
+    arity(3);
+    auto x = read(arg(0), s8);
+    auto* amount = llvm::dyn_cast<llvm::ConstantInt>(arg(1));
+    auto p = active(arg(2), 0);
+    check(amount && amount->getBitWidth() <= 16 &&
+          amount->getZExtValue() < 8, "invalid byte shift amount");
+    auto shift = static_cast<int>(amount->getZExtValue());
+    const char* opc = op == "vshrs.u.x.v256i8" ? "VSHRI_U8"
+                    : op == "vshrs.s.x.v256i8" ? "VSHRI_I8" : "VSHLI_B8";
+    write(&inst, s8, std::min(x.valid, p.count), opc, {x.reg, shift, p.reg});
+    return;
+  }
+  if (op == "vand.x.v256i8" || op == "vor.x.v256i8" || op == "vxor.x.v256i8") {
+    arity(3);
+    auto x = read(arg(0), s8), y = read(arg(1), s8);
+    auto p = active(arg(2), 0);
+    int valid = std::min({x.valid, y.valid, p.count});
+    check(valid > 0, "inactive byte logic operand");
+    const char* opc = op == "vand.x.v256i8" ? "VAND_B8"
+                    : op == "vor.x.v256i8" ? "VOR_B8" : "VXOR_B8";
+    write(&inst, s8, valid, opc, {x.reg, y.reg, p.reg});
+    return;
+  }
+  if (op == "vshrs.u.x.v64i32" || op == "vshls.u.x.v64i32" ||
+      op == "vshrs.s.x.v64i32" || op == "vshls.s.x.v64i32") {
     arity(3);
     auto x = read(arg(0), s32);
     auto* amount = llvm::dyn_cast<llvm::ConstantInt>(arg(1));
@@ -2381,6 +2380,9 @@ void Selector::call(const llvm::CallInst& inst) {
     bool right = op == "vshrs.u.x.v64i32";
     auto shift = static_cast<int>(amount->getZExtValue());
     if (right) upperBounds.emplace(&inst, bound(arg(0)) >> shift);
+    else if ((op == "vshls.u.x.v64i32" || op == "vshls.s.x.v64i32") &&
+             bound(arg(0)) <= (UINT32_MAX >> shift))
+      upperBounds.emplace(&inst, bound(arg(0)) << shift);
     if (right && laneShifts.count(arg(0)))
       laneShifts.emplace(&inst,std::min(6u,laneShifts.at(arg(0))+unsigned(shift)));
     write(&inst, s32, std::min(x.valid,p.count), right ? "VSHRI_U32" :
@@ -2418,7 +2420,7 @@ void Selector::call(const llvm::CallInst& inst) {
     bool chained = comparisons.count(arg(2));
     auto p=chained ? comparisons.at(arg(2)) : active(arg(2),2);
     check(inst.getType()==pred && p.count==64 && x.valid==64,"invalid scalar comparison mask");
-    int pd=nextPredicate();
+    int pd=nextPredicate(false,p.reg);
     emit(scalarCompare.at(stem)+(type==s32 ? "_I32" : "_F32"),{pd,x.reg,sn,p.reg});
     if (chained) --predicateUses.at(arg(2));
     comparisons.emplace(&inst,Predicate{64,pd});
@@ -2518,17 +2520,45 @@ void Selector::call(const llvm::CallInst& inst) {
     check(inst.getType()->isVoidTy() && !imm(4) &&
           (single ? type == f32 || type==s32 || singleHalf : packWordByte || packByte || packHalf || dist == static_cast<uint32_t>(width)), "unsupported store");
     uint32_t size = single ? (singleHalf ? 2 : 4) : packHalf ? 128 : 256;
-    auto mask = masks.find(arg(5));
-    check(mask != masks.end() && mask->second.first == single, "wrong store predicate");
-    if (!mask->second.count) {
-      check(type==s32 && dist==2 && mask->second.width==2,"invalid empty word store");
-      (void)access(arg(1),size,byteOffset(2));
-      return;
+    bool undefSinglePred = single && llvm::isa<llvm::UndefValue>(arg(5));
+    bool compPred = !single && !undefSinglePred && comparisons.count(arg(5));
+    unsigned maskCount = 1;
+    if (compPred) {
+      auto cp = comparisons.at(arg(5));
+      int expectedLanes = 256 >> (singleHalf ? 2 : width);
+      check(cp.count == expectedLanes, "wrong store predicate");
+      maskCount = cp.count;
+    } else if (!undefSinglePred) {
+      auto mask = masks.find(arg(5));
+      check(mask != masks.end() && mask->second.first == single, "wrong store predicate");
+      if (!mask->second.count) {
+        check(type==s32 && dist==2 && mask->second.width==2,"invalid empty word store");
+        (void)access(arg(1),size,byteOffset(2));
+        return;
+      }
+      maskCount = mask->second.count;
     }
-    bool full = type == f32 && dist == 2 && mask->second.count == 64;
-    auto extent = mask->second.count * (packByte ? 1u : packHalf ? 2u : 1u << width);
+    bool full = !compPred && type == f32 && dist == 2 && maskCount == 64;
+    auto extent = maskCount * (packByte ? 1u : packHalf ? 2u : 1u << width);
     auto a = access(arg(1), size, byteOffset(2), single ? Mode::Broadcast : full ? Mode::Update : Mode::Normal, extent, true);
-    auto p = active(arg(5), singleHalf ? 2 : width, single && inst.getNextNode()==&fn.front().back());
+    Predicate p;
+    if (compPred) {
+      p = comparisons.at(arg(5));
+      --predicateUses.at(arg(5));
+    } else if (undefSinglePred) {
+      int predWidth = singleHalf ? 2 : width;
+      if (auto it = predicates.find({predWidth, 1}); it != predicates.end()) {
+        p = {1, it->second};
+      } else {
+        bool finalStore = inst.getNextNode() == &fn.front().back();
+        int reg = finalStore ? 1 : nextPredicate();
+        emit("PSET", {reg, 1, predWidth});
+        predicates[{predWidth, 1}] = reg;
+        p = {1, reg};
+      }
+    } else {
+      p = active(arg(5), singleHalf ? 2 : width, single && inst.getNextNode()==&fn.front().back());
+    }
     check(data.valid >= p.count, "store reads inactive lanes");
     if (a.registerOffset)
       emit("VSTS", {data.reg, a.slot, a.offset, dist, p.reg, 0});
@@ -2598,25 +2628,32 @@ void Selector::call(const llvm::CallInst& inst) {
     auto p = active(arg(2),2);
     check(inst.getType()==pred && x.part==0 && y.part==0 && (p.count==32 || p.count==64) &&
           x.valid>=p.count && y.valid>=p.count, "invalid unpacked half comparison");
-    int pd = nextPredicate();
+    int pd = nextPredicate(false,p.reg);
     emit(type==s16 ? "VCMP_NE_I16" : "VCMP_NE_F16",{pd,x.reg,y.reg,p.reg});
     comparisons.emplace(&inst,Predicate{p.count,pd});
     predicateUses.emplace(&inst,inst.getNumUses());
     return;
   }
-  if (op == "vdup.z.v64f32") {
+  if (op == "vdup.z.v64f32" || op == "vdup.z.v64i32") {
     arity(3);
-    auto x = read(arg(0), f32);
+    auto ty = op == "vdup.z.v64f32" ? f32 : s32;
+    auto x = read(arg(0), ty);
     auto p = active(arg(1), 2);
     check(imm(2) == 1 && x.valid >= 1, "unsupported vector duplicate mode");
-    write(&inst, f32, p.count, "VDUP_F32", {x.reg, p.reg});
+    if (ty == s32 && bound(arg(0)) < UINT32_MAX) upperBounds.emplace(&inst, bound(arg(0)));
+    write(&inst, ty, p.count, "VDUP_F32", {x.reg, p.reg});
     return;
   }
   if (stem == "vdups.z") {
     arity(3);
     check(imm(2) == 1, "unsupported duplicate mode");
     int sn = scalar(0, type);
-    if (type == s32) upperBounds.emplace(&inst, imm(0));
+    if (type == s32) {
+      if (llvm::isa<llvm::ConstantInt>(arg(0))) {
+        upperBounds.emplace(&inst, imm(0));
+        constBroadcasts.emplace(&inst, imm(0));
+      }
+    }
     // scalar() checked the constant type. Treat all index bits as unsigned.
     if (type == s16) upperBounds.emplace(&inst, llvm::cast<llvm::ConstantInt>(arg(0))->getZExtValue());
     auto p = active(arg(1), width);
@@ -2675,14 +2712,17 @@ void Selector::call(const llvm::CallInst& inst) {
   }
 
   static const std::map<std::string, std::string> unary = {
-      {"vabs.x", "VABS"}, {"vsqrt.x", "VSQRT"}, {"vexp.x", "VEXP"}, {"vln.x", "VLN"}};
-  if (unary.count(stem) && (type == f32 || type == f16 || stem == "vabs.x")) {
+      {"vabs.x", "VABS"}, {"vneg.x", "VNEG"}, {"vsqrt.x", "VSQRT"}, {"vexp.x", "VEXP"}, {"vln.x", "VLN"}};
+  if (unary.count(stem) && (type == f32 || type == f16 || stem == "vabs.x" || stem == "vneg.x")) {
     arity(2);
     Vec x = read(arg(0), type);
     auto p = active(arg(1), width);
     check(x.valid >= p.count, "inactive unary operand");
     std::string opcode = unary.at(stem);
-    if (type != f32) opcode += type == f16 ? "_F16" : type == s16 ? "_I16" : "_I32";
+    if (stem == "vneg.x")
+      opcode += type == f32 ? "_F32" : type == f16 ? "_F16" : type == s16 ? "_I16" : "_I32";
+    else if (type != f32)
+      opcode += type == f16 ? "_F16" : type == s16 ? "_I16" : "_I32";
     write(&inst, type, p.count, opcode, {x.reg, p.reg});
     return;
   }
@@ -2692,7 +2732,8 @@ void Selector::call(const llvm::CallInst& inst) {
       {"vadds.s.x.v128i16", "VADDS_I16"}, {"vmins.s.x.v128i16", "VMINS_I16"},
       {"vmaxs.s.x.v128i16", "VMAXS_I16"},
       {"vmins.s.x.v64f32", "VMINS_F32"}, {"vmaxs.s.x.v64f32", "VMAXS_F32"},
-      {"vadds.u.x.v64i32", "VADDS_U32"}, {"vadds.s.x.v64i32", "VADDS_I32"}, {"vmins.s.x.v64i32", "VMINS_I32"},
+      {"vadds.u.x.v64i32", "VADDS_U32"}, {"vadds.s.x.v64i32", "VADDS_I32"},
+      {"vmins.s.x.v64i32", "VMINS_I32"}, {"vmins.u.x.v64i32", "VMINS_U32"},
       {"vmaxs.s.x.v64i32", "VMAXS_I32"}, {"vtrc.f32.x", "VTRC"}};
   if (scaled.count(op)) {
     arity(3);
@@ -2709,6 +2750,8 @@ void Selector::call(const llvm::CallInst& inst) {
     if ((op == "vadds.s.x.v64i32" || op == "vadds.u.x.v64i32") &&
         llvm::isa<llvm::ConstantInt>(arg(1)) && bound(arg(0)) <= UINT32_MAX - imm(1))
       upperBounds.emplace(&inst, bound(arg(0)) + imm(1));
+    if (op == "vmins.u.x.v64i32" && llvm::isa<llvm::ConstantInt>(arg(1)))
+      upperBounds.emplace(&inst, std::min(bound(arg(0)), imm(1)));
     write(&inst, type, p.count, scaled.at(op), {x.reg, mode, p.reg});
     return;
   }
@@ -2716,7 +2759,10 @@ void Selector::call(const llvm::CallInst& inst) {
   static const std::map<std::string, std::string> integerCompare = {
       {"vcmp.eq.s.z", "VCMP_EQ"}, {"vcmp.ne.s.z", "VCMP_NE"},
       {"vcmp.lt.s.z", "VCMP_LT"}, {"vcmp.le.s.z", "VCMP_LE"},
-      {"vcmp.gt.s.z", "VCMP_GT"}, {"vcmp.ge.s.z", "VCMP_GE"}};
+      {"vcmp.gt.s.z", "VCMP_GT"}, {"vcmp.ge.s.z", "VCMP_GE"},
+      {"vcmp.eq.u.z", "VCMP_EQ"}, {"vcmp.ne.u.z", "VCMP_NE"},
+      {"vcmp.lt.u.z", "VCMP_LT"}, {"vcmp.le.u.z", "VCMP_LE"},
+      {"vcmp.gt.u.z", "VCMP_GT"}, {"vcmp.ge.u.z", "VCMP_GE"}};
   static const std::map<std::string, std::string> floatCompare = {
       {"vcmp.gt.s.z.v64f32", "VCMP_GT"}, {"vcmp.lt.s.z.v64f32", "VCMP_LT"},
       {"vcmp.le.s.z.v128f16", "VCMP_LE_F16"},
@@ -2726,7 +2772,9 @@ void Selector::call(const llvm::CallInst& inst) {
   auto cmp = compare.find(integer ? stem : op);
   static const std::map<std::string, std::pair<std::string, std::string>> logic = {
       {"vand.x", {"VAND_B16", "VAND"}}, {"vor.x", {"VOR_B16", "VOR_B32"}},
-      {"vxor.x", {"VXOR_B16", "VXOR_B32"}}};
+      {"vxor.x", {"VXOR_B16", "VXOR_B32"}},
+      {"vshr.u.x", {"VSHR_U16", "VSHR_U32"}}, {"vshr.s.x", {"VSHR_I16", "VSHR_I32"}},
+      {"vshl.u.x", {"VSHL_U16", "VSHL_U32"}}, {"vshl.s.x", {"VSHL_I16", "VSHL_I32"}}};
   auto bitOp = integer ? logic.find(stem) : logic.end();
   static const std::map<std::string, std::string> binary = {
       {"vadd.s.x", "VADD"}, {"vsub.s.x", "VSUB"}, {"vmul.s.x", "VMUL"},
@@ -2736,6 +2784,8 @@ void Selector::call(const llvm::CallInst& inst) {
     auto x = read(arg(0),s32), y = read(arg(1),s32);
     auto p = active(arg(2),2);
     check(std::min(x.valid,y.valid) >= p.count,"inactive unsigned operand");
+    if (stem == "vadd.u.x" && bound(arg(0)) <= UINT32_MAX - bound(arg(1)))
+      upperBounds.emplace(&inst, bound(arg(0)) + bound(arg(1)));
     write(&inst,s32,p.count,stem == "vadd.u.x" ? "VADD" : "VSUB",{x.reg,y.reg,p.reg,4});
     return;
   }
@@ -2764,11 +2814,11 @@ void Selector::call(const llvm::CallInst& inst) {
   bool compareSelect = sel && comparisons.count(arg(2));
   auto p = compareSelect ? comparisons.at(arg(2)) : active(arg(2), width);
   if (sel) check(!wordScopes.count(arg(2)) && (!compareSelect || p.count==lanes ||
-                 (width==2 && (p.count==1 || p.count==4 || p.count==16 || p.count==32))),"incompatible comparison width");
+                 (width==2 && (p.count==1 || p.count==4 || p.count==8 || p.count==16 || p.count==32))),"incompatible comparison width");
   int valid = p.count;
   // The reduction template combines lane zero with a broadcast under PALL.
   // Track lane zero as the only defined result, even though PALL was issued.
-  if (((type == f32 && (stem == "vadd.s.x" || stem == "vmax.s.x")) ||
+  if (((type == f32 && (stem == "vadd.s.x" || stem == "vmax.s.x" || stem == "vmin.s.x")) ||
        (type==s32 && stem=="vmin.s.x")) && y.reduced &&
       p.count == 64 && (x.valid == 64 || x.valid == 1)) valid = 1;
   else if (sel) valid = std::min({x.valid,y.valid,p.count});
@@ -2777,10 +2827,13 @@ void Selector::call(const llvm::CallInst& inst) {
   // lanes stay defined up to the false operand's limit, even for short VL.
   if (sel && !compareSelect && x.valid>=p.count) valid = y.valid;
   if (cmp != compare.end()) {
-    check(inst.getType() == pred && ((width == 2 && (valid == 1 || valid == 4 || valid == 16 || valid == 32)) || valid == lanes), "invalid comparison mask");
-    int pd = nextPredicate();
+    check(inst.getType() == pred && ((width == 2 && (valid == 1 || valid == 4 || valid == 8 || valid == 16 || valid == 32)) || valid == lanes), "invalid comparison mask");
+    int pd = nextPredicate(false,p.reg);
     auto opcode = cmp->second;
-    if (integer) opcode += width == 1 ? "_I16" : "_I32";
+    if (integer) {
+      bool uns = stem.find(".u.z") != std::string::npos;
+      opcode += width == 1 ? (uns ? "_U16" : "_I16") : (uns ? "_U32" : "_I32");
+    }
     emit(opcode, {pd, x.reg, y.reg, p.reg});
     comparisons.emplace(&inst, Predicate{valid, pd});
     predicateUses.emplace(&inst,inst.getNumUses());
@@ -2806,11 +2859,45 @@ void Selector::call(const llvm::CallInst& inst) {
         }
       }
     }
+    if (integer) {
+      uint32_t b0 = bound(arg(0)), b1 = bound(arg(1));
+      if ((stem == "vadd.u.x" || stem == "vadd.s.x") && b0 <= UINT32_MAX - b1)
+        upperBounds.emplace(&inst, b0 + b1);
+      else if (stem == "vmin.u.x")
+        upperBounds.emplace(&inst, std::min(b0, b1));
+      else if (stem == "vmax.u.x" && b0 < UINT32_MAX && b1 < UINT32_MAX)
+        upperBounds.emplace(&inst, std::max(b0, b1));
+      else if ((stem == "vmul.u.x" || stem == "vmul.s.x") && b0 < UINT32_MAX && b1 < UINT32_MAX &&
+               uint64_t(b0) * uint64_t(b1) <= UINT32_MAX)
+        upperBounds.emplace(&inst, b0 * b1);
+    }
     write(&inst, type, valid, binary.at(stem), {x.reg, y.reg, p.reg, aluType});
   } else {
-    if (stem == "vand.x") upperBounds.emplace(&inst, std::min(bound(arg(0)), bound(arg(1))));
+    if (stem == "vand.x") {
+      uint32_t b0 = bound(arg(0)), b1 = bound(arg(1));
+      uint32_t ub = std::min(b0, b1);
+      auto tighten = [&](uint32_t m, Value maskVal) {
+        auto it = constBroadcasts.find(maskVal);
+        if (it == constBroadcasts.end()) return;
+        uint32_t bits = m;
+        bits |= bits >> 1;
+        bits |= bits >> 2;
+        bits |= bits >> 4;
+        bits |= bits >> 8;
+        bits |= bits >> 16;
+        ub = std::min(ub, bits & it->second);
+      };
+      tighten(b0, arg(1));
+      tighten(b1, arg(0));
+      upperBounds.emplace(&inst, ub);
+    }
     std::string opcode = "VEXPDIF";
     if (sel) {
+      if (integer) {
+        uint32_t b0 = bound(arg(0)), b1 = bound(arg(1));
+        if (b0 < UINT32_MAX && b1 < UINT32_MAX)
+          upperBounds.emplace(&inst, std::max(b0, b1));
+      }
       opcode = width == 1 ? "VSEL_B16" : "VSEL";
       if (compareSelect) --predicateUses.at(arg(2));
     }
@@ -2941,6 +3028,4837 @@ lowerVectorSSA(const llvm::Function& fn, const std::vector<uint32_t>& args) {
   std::vector<uint32_t> words;
   for (const auto& slot : slots) words.push_back(std::get<uint32_t>(slot));
   return {std::move(code), std::move(words)};
+}
+
+namespace {
+
+static void cleanupVFCode(std::vector<uint8_t>& code);
+
+class CFGVectorSelector {
+  const llvm::Function& fn;
+  const std::vector<VFWord>& args;
+  const llvm::CallInst* callSite;
+  VFOptions options;
+  const llvm::DataLayout& dl;
+  Type f32, s32, f16, bf16, s16, s8, pred;
+  struct AutoIncInfo { int ptrReg; int64_t stride32; };
+  std::unordered_map<const llvm::CallInst*, AutoIncInfo> autoIncPtr;
+  std::unordered_map<Value, int> promotedBasePtr;
+  std::optional<uint32_t> scratch29Val;
+  std::optional<std::pair<int, uint32_t>> scratchP7;
+  std::optional<std::pair<int, uint32_t>> scratchP0;
+  int allTrueB32Pred = -1;
+  std::unordered_set<const llvm::Instruction*> uniqueEntryAllTrueB32;
+  std::unordered_map<const llvm::Instruction*, int> scalarFPScratchReg;
+
+  std::vector<VFWord> pbWords;
+  std::unordered_map<Value, const llvm::Constant*> constArgMap;
+  std::unordered_map<Value, uint32_t> staticPtrArgs;
+  std::unordered_map<Value, int> argPBSlot; // 1..20
+  std::unordered_map<Value, int> argPBHiSlot; // 1..20 for i64 arguments
+  struct UBRange { uint32_t start, end; };
+  std::vector<UBRange> bbStored;
+
+  std::optional<uint32_t> tryStaticUBAddr(Value ptr, Value off) const {
+    auto [base, delta] = decomposeConstOffset(ptr);
+    auto it = staticPtrArgs.find(base);
+    if (it == staticPtrArgs.end()) return std::nullopt;
+    auto cOff = tryConstU32(off);
+    if (!cOff) return std::nullopt;
+    int64_t addr = static_cast<int64_t>(it->second) + delta + static_cast<int64_t>(*cOff);
+    if (addr < 0) return std::nullopt;
+    return static_cast<uint32_t>(addr);
+  }
+
+  std::vector<const llvm::BasicBlock*> rpo;
+  std::unordered_map<const llvm::BasicBlock*, size_t> bbIndex;
+
+  enum class Bank { None, Vec, Pred, Scalar };
+
+  static bool isVecType(Type t) {
+    auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(t);
+    return vt && !vt->getElementType()->isIntegerTy(1);
+  }
+  static bool isPredType(Type t) {
+    auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(t);
+    return vt && vt->getElementType()->isIntegerTy(1);
+  }
+  static bool isScalarType(Type t) {
+    return t->isIntegerTy() || t->isFloatTy() || t->isPointerTy();
+  }
+
+  Value canon(Value v) const {
+    while (v) {
+      if (auto it = constArgMap.find(v); it != constArgMap.end()) return it->second;
+      if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(v)) {
+        if ((isVecType(bc->getType()) && isVecType(bc->getOperand(0)->getType())) ||
+            (isScalarType(bc->getType()) && isScalarType(bc->getOperand(0)->getType()))) {
+          v = bc->getOperand(0);
+          continue;
+        }
+      }
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+        if (ze->getSrcTy()->isIntegerTy(32) && ze->getDestTy()->isIntegerTy(64)) {
+          v = ze->getOperand(0);
+          continue;
+        }
+        if (ze->getSrcTy()->isIntegerTy() && ze->getDestTy()->isIntegerTy()) {
+          auto it = boundedZeroExt.find(ze->getOperand(0));
+          if (it != boundedZeroExt.end() && it->second <= ze->getSrcTy()->getIntegerBitWidth()) {
+            v = ze->getOperand(0);
+            continue;
+          }
+        }
+      }
+      if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(v)) {
+        if (tr->getSrcTy()->isIntegerTy(64) && tr->getDestTy()->isIntegerTy(32)) {
+          v = tr->getOperand(0);
+          continue;
+        }
+        if (tr->getSrcTy()->isIntegerTy() && tr->getDestTy()->isIntegerTy()) {
+          auto it = boundedZeroExt.find(tr->getOperand(0));
+          if (it != boundedZeroExt.end() && it->second <= tr->getDestTy()->getIntegerBitWidth()) {
+            v = tr->getOperand(0);
+            continue;
+          }
+        }
+      }
+      if (auto* p2i = llvm::dyn_cast<llvm::PtrToIntInst>(v)) {
+        v = p2i->getOperand(0);
+        continue;
+      }
+      if (auto* i2p = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+        v = i2p->getOperand(0);
+        continue;
+      }
+      if (auto* ci = llvm::dyn_cast<llvm::CallInst>(v); ci && fusedPackB16.count(ci)) {
+        v = ci->getArgOperand(0);
+        continue;
+      }
+      break;
+    }
+    return v;
+  }
+
+  std::optional<uint32_t> tryConstU32(Value v) const {
+    v = canon(v);
+    if (!v) return std::nullopt;
+    if (auto it = staticPtrArgs.find(v); it != staticPtrArgs.end()) return it->second;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v))
+      return static_cast<uint32_t>(ci->getZExtValue());
+    if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(v)) {
+      if (cf->getType()->isFloatTy())
+        return static_cast<uint32_t>(cf->getValueAPF().bitcastToAPInt().getZExtValue());
+    }
+    if (llvm::isa<llvm::ConstantPointerNull>(v)) return 0u;
+    if (llvm::isa<llvm::UndefValue>(v)) return 0u;
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+          ce->getOpcode() == llvm::Instruction::PtrToInt ||
+          ce->getOpcode() == llvm::Instruction::AddrSpaceCast ||
+          ce->getOpcode() == llvm::Instruction::BitCast)
+        return tryConstU32(ce->getOperand(0));
+      if (ce->getOpcode() == llvm::Instruction::GetElementPtr) {
+        auto base = tryConstU32(ce->getOperand(0));
+        if (!base) return std::nullopt;
+        llvm::APInt off(64, 0);
+        if (llvm::cast<llvm::GEPOperator>(ce)->accumulateConstantOffset(dl, off))
+          return static_cast<uint32_t>(*base + off.getSExtValue());
+      }
+    }
+    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      auto base = tryConstU32(gep->getPointerOperand());
+      if (base) {
+        llvm::APInt off(64, 0);
+        if (gep->accumulateConstantOffset(dl, off))
+          return static_cast<uint32_t>(*base + off.getSExtValue());
+      }
+    }
+    return std::nullopt;
+  }
+
+  int allocPBSlot(VFWord w) {
+    for (size_t i = 0; i < pbWords.size(); ++i)
+      if (pbWords[i] == w) return static_cast<int>(i + 1);
+    check(pbWords.size() < 20, "CFG VF: PUSH_PB exceeds 20 slots");
+    pbWords.push_back(w);
+    return static_cast<int>(pbWords.size());
+  }
+  std::pair<int, int> allocPBSlotPair(VFWord w) {
+    for (size_t i = 1; i + 1 < pbWords.size(); i += 2) {
+      if (pbWords[i] == w && pbWords[i + 1] == w)
+        return {static_cast<int>(i + 1), static_cast<int>(i + 2)};
+    }
+    if ((pbWords.size() % 2) == 0) {
+      check(pbWords.size() < 20, "CFG VF: PUSH_PB exceeds 20 slots");
+      pbWords.push_back(uint32_t(0));
+    }
+    check(pbWords.size() + 2 <= 20, "CFG VF: PUSH_PB exceeds 20 slots");
+    int lo = static_cast<int>(pbWords.size()) + 1;
+    pbWords.push_back(w);
+    pbWords.push_back(w);
+    return {lo, lo + 1};
+  }
+
+  struct BankRA {
+    std::unordered_map<Value, int> vregOf;
+    std::vector<Value> valOf;
+    std::vector<int> color;
+    std::vector<std::vector<uint64_t>> liveIn;
+    std::vector<std::vector<uint64_t>> phiDef;
+    int maxRegs = 0;
+    int regBase = 0;
+
+    int intern(Value v) {
+      auto it = vregOf.find(v);
+      if (it != vregOf.end()) return it->second;
+      int id = static_cast<int>(valOf.size());
+      vregOf[v] = id;
+      valOf.push_back(v);
+      return id;
+    }
+  };
+  BankRA vecRA, predRA, scalarRA;
+  std::unordered_map<Value, unsigned> boundedZeroExt;
+  std::vector<int> freeScalarRegs;
+  std::unordered_map<uint32_t, int> hoistedConst;
+  std::unordered_map<uint32_t, int> globalHoistedConst;
+  std::unordered_set<const llvm::CallInst*> fusedPackB16;
+  std::unordered_set<const llvm::CallInst*> fusedNarrowStore;
+  std::unordered_set<const llvm::CallInst*> fusedNarrowPred;
+  bool rematBroadcasts = false;
+  bool rematReadonlyLoads = false;
+  bool rematPreds = false;
+  bool rematPredUsesVecScratch = false;
+  bool rematScalarConstOff = false;
+
+  static const std::map<std::string, std::string>& cfgCmpMap() {
+    static const std::map<std::string, std::string> m = {
+      {"vcmp.eq.s.z.v64f32", "VCMP_EQ"}, {"vcmp.ne.s.z.v64f32", "VCMP_NE_F32"},
+      {"vcmp.lt.s.z.v64f32", "VCMP_LT"}, {"vcmp.le.s.z.v64f32", "VCMP_LE_F32"},
+      {"vcmp.gt.s.z.v64f32", "VCMP_GT"}, {"vcmp.ge.s.z.v64f32", "VCMP_GE_F32"},
+      {"vcmp.eq.s.z.v64i32", "VCMP_EQ_I32"}, {"vcmp.ne.s.z.v64i32", "VCMP_NE_I32"},
+      {"vcmp.lt.s.z.v64i32", "VCMP_LT_I32"}, {"vcmp.le.s.z.v64i32", "VCMP_LE_I32"},
+      {"vcmp.gt.s.z.v64i32", "VCMP_GT_I32"}, {"vcmp.ge.s.z.v64i32", "VCMP_GE_I32"},
+      {"vcmp.eq.u.z.v64i32", "VCMP_EQ_U32"}, {"vcmp.ne.u.z.v64i32", "VCMP_NE_U32"},
+      {"vcmp.lt.u.z.v64i32", "VCMP_LT_U32"}, {"vcmp.le.u.z.v64i32", "VCMP_LE_U32"},
+      {"vcmp.gt.u.z.v64i32", "VCMP_GT_U32"}, {"vcmp.ge.u.z.v64i32", "VCMP_GE_U32"},
+      {"vcmp.eq.u.z.v128i16", "VCMP_EQ_U16"}, {"vcmp.ne.u.z.v128i16", "VCMP_NE_U16"},
+      {"vcmp.lt.u.z.v128i16", "VCMP_LT_U16"}, {"vcmp.le.u.z.v128i16", "VCMP_LE_U16"},
+      {"vcmp.gt.u.z.v128i16", "VCMP_GT_U16"}, {"vcmp.ge.u.z.v128i16", "VCMP_GE_U16"},
+      {"vcmp.eq.s.z.v128i16", "VCMP_EQ_I16"}, {"vcmp.ne.s.z.v128i16", "VCMP_NE_I16"},
+      {"vcmp.lt.s.z.v128i16", "VCMP_LT_I16"}, {"vcmp.le.s.z.v128i16", "VCMP_LE_I16"},
+      {"vcmp.gt.s.z.v128i16", "VCMP_GT_I16"}, {"vcmp.ge.s.z.v128i16", "VCMP_GE_I16"},
+      {"vcmp.eq.u.z.v256i8", "VCMP_EQ_U8"}, {"vcmp.ne.u.z.v256i8", "VCMP_NE_U8"},
+      {"vcmp.lt.u.z.v256i8", "VCMP_LT_U8"}, {"vcmp.le.u.z.v256i8", "VCMP_LE_U8"},
+      {"vcmp.gt.u.z.v256i8", "VCMP_GT_U8"}, {"vcmp.ge.u.z.v256i8", "VCMP_GE_U8"},
+      {"vcmp.eq.s.z.v256i8", "VCMP_EQ_I8"}, {"vcmp.ne.s.z.v256i8", "VCMP_NE_I8"},
+      {"vcmp.lt.s.z.v256i8", "VCMP_LT_I8"}, {"vcmp.le.s.z.v256i8", "VCMP_LE_I8"},
+      {"vcmp.gt.s.z.v256i8", "VCMP_GT_I8"}, {"vcmp.ge.s.z.v256i8", "VCMP_GE_I8"},
+    };
+    return m;
+  }
+
+  bool isSimpleScalar(Value sv) const {
+    sv = canon(sv);
+    return tryConstU32(sv).has_value() || argPBSlot.count(sv);
+  }
+
+  bool isPureRematVec(Value v) const {
+    v = canon(v);
+    auto* call = llvm::dyn_cast<llvm::CallInst>(v);
+    if (!call || !call->getCalledFunction()) return false;
+    auto name = call->getCalledFunction()->getName();
+    if (!name.consume_front("llvm.hivm.")) return false;
+    if (name == "vbr.v64f32" || name == "vbr.v64i32" ||
+        name == "vbr.signed.v64i32" || name == "vbr.v256i8")
+      return isSimpleScalar(call->getArgOperand(0));
+    if (name == "vci.v64i32" || name == "vci.v64f32")
+      return isSimpleScalar(call->getArgOperand(0));
+    if (name == "vdups.z.v64f32" || name == "vdups.z.v64i32" ||
+        name == "vdups.z.v128i16" || name == "vdups.z.v128f16" ||
+        name == "vdups.z.v256i8") {
+      if (!isSimpleScalar(call->getArgOperand(0))) return false;
+      auto* pCall = llvm::dyn_cast<llvm::CallInst>(canon(call->getArgOperand(1)));
+      return pCall && pCall->getCalledFunction() &&
+             pCall->getCalledFunction()->getName().starts_with("llvm.hivm.pset.");
+    }
+    return false;
+  }
+
+  bool isRematPred(Value v) const {
+    if (!rematPreds) return false;
+    v = canon(v);
+    auto* call = llvm::dyn_cast<llvm::CallInst>(v);
+    if (!call || !call->getCalledFunction()) return false;
+    auto name = call->getCalledFunction()->getName();
+    if (!name.consume_front("llvm.hivm.")) return false;
+    if (name == "pset.b32" || name == "pset.b16" || name == "pset.b8") {
+      if (fusedNarrowPred.count(call)) return false;
+      return tryConstU32(call->getArgOperand(0)).has_value();
+    }
+    if (name == "pge.b32" || name == "pge.b16" || name == "pge.b8")
+      return isSimpleScalar(call->getArgOperand(0)) && isSimpleScalar(call->getArgOperand(1));
+    if (cfgCmpMap().count(name.str())) {
+      auto* pCall = llvm::dyn_cast<llvm::CallInst>(canon(call->getArgOperand(2)));
+      bool simpleMask = pCall && pCall->getCalledFunction() &&
+                        pCall->getCalledFunction()->getName().starts_with("llvm.hivm.pset.") &&
+                        tryConstU32(pCall->getArgOperand(0)).has_value();
+      return simpleMask && isPureRematVec(call->getArgOperand(0)) &&
+             isPureRematVec(call->getArgOperand(1));
+    }
+    return false;
+  }
+
+  std::pair<Value, int64_t> decomposeConstOffset(Value v) const {
+    int64_t totalOff = 0;
+    while (true) {
+      v = canon(v);
+      if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+        llvm::APInt off(64, 0);
+        if (gep->accumulateConstantOffset(dl, off)) {
+          totalOff += off.getSExtValue();
+          v = gep->getPointerOperand();
+          continue;
+        }
+      }
+      if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+        if (ce->getOpcode() == llvm::Instruction::GetElementPtr) {
+          llvm::APInt off(64, 0);
+          if (llvm::cast<llvm::GEPOperator>(ce)->accumulateConstantOffset(dl, off)) {
+            totalOff += off.getSExtValue();
+            v = ce->getOperand(0);
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    return {v, totalOff};
+  }
+
+  bool isFoldableMemGEP(Value v, unsigned depth = 0) const {
+    if (!options.foldMemOffsets || depth >= 8) return false;
+    v = canon(v);
+    if (tryConstU32(v).has_value()) return false;
+    auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v);
+    if (!gep || gep->use_empty()) return false;
+    llvm::APInt off(64, 0);
+    if (!gep->accumulateConstantOffset(dl, off)) return false;
+    for (const auto* u : gep->users()) {
+      if (auto* call = llvm::dyn_cast<llvm::CallInst>(u)) {
+        if (!call->getCalledFunction()) return false;
+        auto fnName = call->getCalledFunction()->getName();
+        if (!fnName.consume_front("llvm.hivm.")) return false;
+        bool isLoad = fnName.starts_with("vldsx1.");
+        bool isStore = fnName.starts_with("vstsx1.");
+        if (!isLoad && !isStore) return false;
+        unsigned ptrIdx = isLoad ? 0 : 1;
+        unsigned offIdx = isLoad ? 1 : 2;
+        unsigned distIdx = isLoad ? 2 : 3;
+        if (call->getArgOperand(ptrIdx) != gep) return false;
+        for (unsigned k = 0; k < call->arg_size(); ++k)
+          if (k != ptrIdx && call->getArgOperand(k) == gep) return false;
+        auto distC = tryConstU32(call->getArgOperand(distIdx));
+        if (!distC || *distC == 3 || *distC == 4 || *distC == 5) return false;
+        auto offC = tryConstU32(call->getArgOperand(offIdx));
+        if (!offC) return false;
+        auto [base, gepOff] = decomposeConstOffset(gep);
+        int64_t totalOff = int64_t(*offC) + gepOff;
+        if (totalOff < 0 || (totalOff % 32) != 0 || (totalOff / 32) >= 128) return false;
+      } else if (llvm::isa<llvm::GetElementPtrInst>(u)) {
+        if (!isFoldableMemGEP(u, depth + 1)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool isRematScalar(Value v) const {
+    if (!rematScalarConstOff) return false;
+    v = canon(v);
+    if (tryConstU32(v).has_value()) return false;
+    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      llvm::APInt off(64, 0);
+      if (gep->accumulateConstantOffset(dl, off)) return true;
+    }
+    return false;
+  }
+
+  bool isReadonlyPtrBase(Value ptr) const {
+    ptr = canon(ptr);
+    while (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr))
+      ptr = canon(gep->getPointerOperand());
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr)) {
+      if (ce->getOpcode() == llvm::Instruction::GetElementPtr)
+        return isReadonlyPtrBase(ce->getOperand(0));
+    }
+    if (auto* arg = llvm::dyn_cast<llvm::Argument>(ptr))
+      return arg->onlyReadsMemory();
+    return false;
+  }
+
+  bool isRematVec(Value v) const {
+    if (!rematBroadcasts && !rematReadonlyLoads) return false;
+    if (rematBroadcasts && isPureRematVec(v)) return true;
+    auto* call = llvm::dyn_cast<llvm::CallInst>(v);
+    if (!call || !call->getCalledFunction()) return false;
+    auto name = call->getCalledFunction()->getName();
+    if (!name.consume_front("llvm.hivm.")) return false;
+    if (rematReadonlyLoads && name.starts_with("vldsx1.")) {
+      Value ptr = call->getArgOperand(0);
+      if (isReadonlyPtrBase(ptr) && tryConstU32(ptr).has_value() &&
+          tryConstU32(call->getArgOperand(1)).has_value() &&
+          tryConstU32(call->getArgOperand(2)).has_value())
+        return true;
+    }
+    return false;
+  }
+
+  static bool isVecPromotedScalarFP(Value v) {
+    auto* inst = llvm::dyn_cast<llvm::Instruction>(v);
+    if (!inst || !inst->getType()->isFloatTy()) return false;
+    if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+      auto opc = bin->getOpcode();
+      return opc == llvm::Instruction::FAdd || opc == llvm::Instruction::FSub ||
+             opc == llvm::Instruction::FMul || opc == llvm::Instruction::FDiv;
+    }
+    if (auto* uo = llvm::dyn_cast<llvm::UnaryOperator>(inst)) {
+      if (uo->getOpcode() == llvm::Instruction::FNeg)
+        return isVecPromotedScalarFP(uo->getOperand(0));
+    }
+    return false;
+  }
+
+  Bank classifyDef(const llvm::Instruction& inst) const {
+    if (inst.getType()->isVoidTy()) return Bank::None;
+    Value c = canon(&inst);
+    if (c != &inst) return Bank::None;
+    if (isVecType(inst.getType())) return isRematVec(&inst) ? Bank::None : Bank::Vec;
+    if (isVecPromotedScalarFP(&inst)) return Bank::Vec;
+    if (isPredType(inst.getType())) return isRematPred(&inst) ? Bank::None : Bank::Pred;
+    if (isScalarType(inst.getType())) {
+      if (tryConstU32(&inst).has_value() || isRematScalar(&inst) || isFoldableMemGEP(&inst)) return Bank::None;
+      return Bank::Scalar;
+    }
+    return Bank::None;
+  }
+
+  bool allocateBank(Bank bank, BankRA& ra) {
+    ra.vregOf.clear();
+    ra.valOf.clear();
+    ra.color.clear();
+    const size_t nBB = rpo.size();
+    for (auto* bb : rpo) {
+      for (const auto& inst : *bb) {
+        if (classifyDef(inst) == bank) ra.intern(&inst);
+      }
+    }
+    const int nV = static_cast<int>(ra.valOf.size());
+    if (nV == 0) return true;
+
+    auto getVReg = [&](Value v) -> int {
+      v = canon(v);
+      if (bank == Bank::Scalar && ((rematScalarConstOff && isRematScalar(v)) || isFoldableMemGEP(v)))
+        v = decomposeConstOffset(v).first;
+      auto it = ra.vregOf.find(v);
+      return it == ra.vregOf.end() ? -1 : it->second;
+    };
+    auto getDefVReg = [&](Value v) -> int {
+      auto it = ra.vregOf.find(v);
+      return it == ra.vregOf.end() ? -1 : it->second;
+    };
+
+    const size_t nWords = (nV + 63) / 64;
+    auto setBit = [](std::vector<uint64_t>& bs, int id) { bs[id / 64] |= (1ULL << (id % 64)); };
+    auto clrBit = [](std::vector<uint64_t>& bs, int id) { bs[id / 64] &= ~(1ULL << (id % 64)); };
+    auto hasBit = [](const std::vector<uint64_t>& bs, int id) { return (bs[id / 64] >> (id % 64)) & 1ULL; };
+
+    std::vector<std::vector<uint64_t>> liveIn(nBB, std::vector<uint64_t>(nWords, 0));
+    std::vector<std::vector<uint64_t>> liveOut(nBB, std::vector<uint64_t>(nWords, 0));
+    std::vector<std::vector<uint64_t>> use(nBB, std::vector<uint64_t>(nWords, 0));
+    std::vector<std::vector<uint64_t>> def(nBB, std::vector<uint64_t>(nWords, 0));
+    std::vector<std::vector<uint64_t>> phiDef(nBB, std::vector<uint64_t>(nWords, 0));
+
+    for (size_t bi = 0; bi < nBB; ++bi) {
+      const auto* bb = rpo[bi];
+      for (const auto& inst : *bb) {
+        if (llvm::isa<llvm::PHINode>(inst)) {
+          int d = getDefVReg(&inst);
+          if (d >= 0) setBit(phiDef[bi], d);
+          continue;
+        }
+        if (getDefVReg(&inst) < 0 && (canon(&inst) != &inst || isRematScalar(&inst) || isFoldableMemGEP(&inst))) continue;
+        for (const auto& op : inst.operands()) {
+          int u = getVReg(op.get());
+          if (u >= 0 && !hasBit(def[bi], u) && !hasBit(phiDef[bi], u)) setBit(use[bi], u);
+        }
+        int d = getDefVReg(&inst);
+        if (d >= 0) setBit(def[bi], d);
+      }
+    }
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (int bi = static_cast<int>(nBB) - 1; bi >= 0; --bi) {
+        std::vector<uint64_t> out(nWords, 0);
+        const auto* bb = rpo[bi];
+        for (const auto* succ : llvm::successors(bb)) {
+          auto sit = bbIndex.find(succ);
+          if (sit == bbIndex.end()) continue;
+          size_t si = sit->second;
+          for (size_t w = 0; w < nWords; ++w)
+            out[w] |= (liveIn[si][w] & ~phiDef[si][w]);
+          for (const auto& phi : succ->phis()) {
+            int idx = phi.getBasicBlockIndex(bb);
+            if (idx >= 0) {
+              int u = getVReg(phi.getIncomingValue(idx));
+              if (u >= 0) setBit(out, u);
+            }
+          }
+        }
+        if (out != liveOut[bi]) { liveOut[bi] = out; changed = true; }
+        std::vector<uint64_t> in(nWords, 0);
+        for (size_t w = 0; w < nWords; ++w)
+          in[w] = use[bi][w] | (out[w] & ~def[bi][w]) | phiDef[bi][w];
+        if (in != liveIn[bi]) { liveIn[bi] = in; changed = true; }
+      }
+    }
+
+    std::vector<std::vector<uint64_t>> adj(nV, std::vector<uint64_t>(nWords, 0));
+    auto addEdge = [&](int a, int b) {
+      if (a == b || a < 0 || b < 0) return;
+      setBit(adj[a], b);
+      setBit(adj[b], a);
+    };
+
+    for (size_t bi = 0; bi < nBB; ++bi) {
+      const auto* bb = rpo[bi];
+      auto live = liveOut[bi];
+      for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
+        const auto& inst = *it;
+        if (llvm::isa<llvm::PHINode>(inst)) continue;
+        if (getDefVReg(&inst) < 0 && (canon(&inst) != &inst || isRematScalar(&inst) || isFoldableMemGEP(&inst))) continue;
+        int d = getDefVReg(&inst);
+        if (d >= 0) {
+          for (size_t w = 0; w < nWords; ++w) {
+            uint64_t bits = live[w];
+            while (bits) {
+              int v = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+              bits &= bits - 1;
+              addEdge(d, v);
+            }
+          }
+          clrBit(live, d);
+        }
+        for (const auto& op : inst.operands()) {
+          int u = getVReg(op.get());
+          if (u >= 0) setBit(live, u);
+        }
+      }
+      std::vector<int> phis;
+      for (const auto& phi : bb->phis()) {
+        int d = getDefVReg(&phi);
+        if (d >= 0) phis.push_back(d);
+      }
+      for (int p : phis) {
+        for (size_t w = 0; w < nWords; ++w) {
+          uint64_t bits = live[w];
+          while (bits) {
+            int v = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+            bits &= bits - 1;
+            addEdge(p, v);
+          }
+        }
+        for (int q : phis) addEdge(p, q);
+      }
+    }
+    ra.liveIn = std::move(liveIn);
+    ra.phiDef = std::move(phiDef);
+
+    std::vector<std::vector<int>> hints(nV);
+    for (auto* bb : rpo) {
+      for (const auto& phi : bb->phis()) {
+        int d = getVReg(&phi);
+        if (d < 0) continue;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+          int u = getVReg(phi.getIncomingValue(i));
+          if (u >= 0 && u != d && !hasBit(adj[d], u)) {
+            hints[d].push_back(u);
+            hints[u].push_back(d);
+          }
+        }
+      }
+      if (options.optVfCfg && bank == Bank::Vec) {
+        for (const auto& inst : *bb) {
+          auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+          if (!call || !call->getCalledFunction()) continue;
+          auto name = call->getCalledFunction()->getName();
+          if (name == "llvm.hivm.vmula.s.m.v64f32" || name == "llvm.hivm.vmadd.m.v64f32" ||
+              name == "llvm.hivm.vmula.s.m.v128f16" || name == "llvm.hivm.vmadd.m.v128f16" ||
+              name == "llvm.hivm.chistv2.v300.v256u8" || name == "llvm.hivm.chistv2.v300.v256s8" ||
+              name == "llvm.hivm.vbr.v64f32" || name == "llvm.hivm.vdups.z.v64f32") {
+            int d = getVReg(&inst);
+            int u = getVReg(call->getArgOperand(0));
+            if (d >= 0 && u >= 0 && u != d && !hasBit(adj[d], u)) {
+              hints[d].push_back(u);
+              hints[u].push_back(d);
+            }
+          }
+        }
+      }
+    }
+
+    // Chaitin-Briggs simplify-select graph coloring
+    std::vector<int> deg(nV, 0);
+    std::vector<bool> removed(nV, false);
+    for (int i = 0; i < nV; ++i)
+      for (size_t w = 0; w < nWords; ++w) deg[i] += __builtin_popcountll(adj[i][w]);
+
+    std::vector<int> stack;
+    stack.reserve(nV);
+    for (int step = 0; step < nV; ++step) {
+      int pick = -1;
+      for (int i = 0; i < nV; ++i) {
+        if (!removed[i] && deg[i] < ra.maxRegs) { pick = i; break; }
+      }
+      if (pick < 0) {
+        for (int i = 0; i < nV; ++i) {
+          if (!removed[i] && (pick < 0 || deg[i] > deg[pick])) pick = i;
+        }
+      }
+      removed[pick] = true;
+      stack.push_back(pick);
+      for (size_t w = 0; w < nWords; ++w) {
+        uint64_t bits = adj[pick][w];
+        while (bits) {
+          int u = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+          bits &= bits - 1;
+          if (!removed[u]) --deg[u];
+        }
+      }
+    }
+
+    ra.color.assign(nV, -1);
+    int rrCursor = 0;
+    for (int idx = nV - 1; idx >= 0; --idx) {
+      int v = stack[idx];
+      uint64_t used = 0;
+      for (size_t w = 0; w < nWords; ++w) {
+        uint64_t bits = adj[v][w];
+        while (bits) {
+          int u = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+          bits &= bits - 1;
+          if (ra.color[u] >= 0) used |= (1ULL << ra.color[u]);
+        }
+      }
+      int chosen = -1;
+      for (int h : hints[v]) {
+        if (ra.color[h] >= 0 && !((used >> ra.color[h]) & 1ULL)) {
+          chosen = ra.color[h];
+          break;
+        }
+      }
+      if (chosen < 0) {
+        if (bank == Bank::Vec && options.scheduleBlocks) {
+          for (int step = 0; step < ra.maxRegs; ++step) {
+            int c = (rrCursor + step) % ra.maxRegs;
+            if (!((used >> c) & 1ULL)) {
+              chosen = c;
+              rrCursor = (c + 1) % ra.maxRegs;
+              break;
+            }
+          }
+        } else {
+          for (int c = 0; c < ra.maxRegs; ++c) {
+            if (!((used >> c) & 1ULL)) { chosen = c; break; }
+          }
+        }
+      }
+      if (chosen < 0) return false;
+      ra.color[v] = chosen;
+    }
+    return true;
+  }
+
+  std::vector<uint8_t> code;
+  size_t branchEmitCount = 0;
+  size_t curWord() const { return code.size() / 4; }
+  void emit(const std::string& opcode, const std::vector<int64_t>& fields) {
+    bool isBranch = (opcode.rfind("SJUMP", 0) == 0 || opcode.rfind("SCBZ", 0) == 0);
+    if (isBranch) ++branchEmitCount;
+    bool isCtrlOrBar = (opcode == "VLOOPV2" || isBranch ||
+                        opcode.rfind("SMEM_BAR_", 0) == 0);
+    if (isCtrlOrBar) {
+      scratch29Val.reset();
+      scratchP7.reset();
+      scratchP0.reset();
+    } else if (!opcode.empty() && opcode[0] == 'S' && !fields.empty()) {
+      if (fields[0] == 29) scratch29Val.reset();
+    } else if (!opcode.empty() &&
+               (opcode[0] == 'P' || opcode.rfind("VCMP", 0) == 0) &&
+               !fields.empty()) {
+      if (fields[0] == 7) scratchP7.reset();
+      if (fields[0] == 0) scratchP0.reset();
+    }
+    auto bytes = encode(opcode, fields);
+    code.insert(code.end(), bytes.begin(), bytes.end());
+  }
+  void patchWord(size_t wordIdx, const std::string& opcode, const std::vector<int64_t>& fields) {
+    auto bytes = encode(opcode, fields);
+    std::copy_n(bytes.begin(), 4, code.begin() + 4 * wordIdx);
+  }
+
+  void loadImm(int sd, uint32_t val) {
+    // SMOVI zero-extends its 16-bit immediate to 32 bits in hardware, so
+    // values in [0, 0xffff] only need SMOVI; only non-zero upper 16 bits
+    // (including negative 32-bit values) need a following SMOVK.
+    int16_t lo = static_cast<int16_t>(val & 0xffffu);
+    emit("SMOVI", {sd, static_cast<int64_t>(lo)});
+    uint32_t hi = (val >> 16) & 0xffffu;
+    if (hi != 0) {
+      emit("SMOVK", {sd, static_cast<int64_t>(hi), 1});
+    }
+  }
+
+  void emitP0(int width, uint32_t pat) {
+    if (options.optVfCfg && scratchP0 &&
+        scratchP0->first == width && scratchP0->second == pat) {
+      return;
+    }
+    emit("PSET", {0, static_cast<int64_t>(pat), width});
+    scratchP0 = {width, pat};
+  }
+  int getAllTrueB32Pred() {
+    if (allTrueB32Pred >= 0) return allTrueB32Pred;
+    emitP0(2, 0);
+    return 0;
+  }
+  bool isAllTrueB32Pred(Value v) const {
+    v = canon(v);
+    auto* c = llvm::dyn_cast<llvm::CallInst>(v);
+    if (!c || !c->getCalledFunction()) return false;
+    if (c->getCalledFunction()->getName() != "llvm.hivm.pset.b32") return false;
+    auto pat = tryConstU32(c->getArgOperand(0));
+    return pat && *pat == 0 && !fusedNarrowPred.count(c);
+  }
+  int vDst(Value v) const {
+    v = canon(v);
+    auto it = vecRA.vregOf.find(v);
+    check(it != vecRA.vregOf.end(), "CFG VF: missing vector dst register");
+    return vecRA.color[it->second];
+  }
+  void emitPureRematVec(int reg, Value v) {
+    v = canon(v);
+    auto* call = llvm::cast<llvm::CallInst>(v);
+    auto name = call->getCalledFunction()->getName();
+    name.consume_front("llvm.hivm.");
+    int sn = sSrc(call->getArgOperand(0), 28);
+    if (name == "vci.v64i32" || name == "vci.v64f32") {
+      emit(name == "vci.v64f32" ? "VCI_F32" : "VCI_I32", {reg, sn, 0});
+    } else if (name.starts_with("vbr.")) {
+      emit("VBR", {reg, sn, name == "vbr.v256i8" ? 0 : 2});
+    } else {
+      auto* pCall = llvm::cast<llvm::CallInst>(canon(call->getArgOperand(1)));
+      auto pName = pCall->getCalledFunction()->getName();
+      int pWidth = pName.ends_with(".b32") ? 2 : pName.ends_with(".b16") ? 1 : 0;
+      uint32_t pat = *tryConstU32(pCall->getArgOperand(0));
+      emitP0(pWidth, pat);
+      const char* opc = name == "vdups.z.v256i8" ? "VDUPS_B8"
+                      : (name == "vdups.z.v128i16" || name == "vdups.z.v128f16") ? "VDUPS_B16" : "VDUPS";
+      emit(opc, {reg, sn, 0});
+    }
+  }
+
+  int vSrc(Value v, int scratchIdx = 0) {
+    v = canon(v);
+    if (isRematVec(v)) {
+      int reg = 30 + scratchIdx;
+      auto* call = llvm::cast<llvm::CallInst>(v);
+      auto name = call->getCalledFunction()->getName();
+      name.consume_front("llvm.hivm.");
+      if (name.starts_with("vldsx1.")) {
+        uint32_t dist = *tryConstU32(call->getArgOperand(2));
+        auto [base, imm32] = resolveMemAddr(call->getArgOperand(0), call->getArgOperand(1), 29,
+                                            dist != 3 && dist != 4 && dist != 5);
+        emit("VLDI", {reg, base, imm32, static_cast<int64_t>(dist), 0});
+        return reg;
+      }
+      emitPureRematVec(reg, v);
+      return reg;
+    }
+    auto it = vecRA.vregOf.find(v);
+    check(it != vecRA.vregOf.end(), "CFG VF: missing vector register");
+    return vecRA.color[it->second];
+  }
+  int vReg(Value v) { return vSrc(v, 0); }
+  int pDst(Value v) const {
+    v = canon(v);
+    auto it = predRA.vregOf.find(v);
+    check(it != predRA.vregOf.end(), "CFG VF: missing predicate dst register");
+    return predRA.regBase + predRA.color[it->second];
+  }
+  void rematPredInto(int dstP, Value v) {
+    v = canon(v);
+    auto* call = llvm::cast<llvm::CallInst>(v);
+    auto name = call->getCalledFunction()->getName();
+    name.consume_front("llvm.hivm.");
+    if (name == "pset.b32" || name == "pset.b16" || name == "pset.b8") {
+      int width = name == "pset.b32" ? 2 : name == "pset.b16" ? 1 : 0;
+      uint32_t pat = *tryConstU32(call->getArgOperand(0));
+      if (options.optVfCfg && dstP == 7 && scratchP7 &&
+          scratchP7->first == width && scratchP7->second == pat) {
+        return;
+      }
+      emit("PSET", {dstP, static_cast<int64_t>(pat), width});
+      if (dstP == 7) scratchP7 = {width, pat};
+      return;
+    }
+    if (name == "pge.b32" || name == "pge.b16" || name == "pge.b8") {
+      int width = name == "pge.b32" ? 2 : name == "pge.b16" ? 1 : 0;
+      auto a0 = tryConstU32(call->getArgOperand(0)), a1 = tryConstU32(call->getArgOperand(1));
+      if (a0 && a1 && *a0 == 0 && *a1 == 0) {
+        emit("PSET", {dstP, 0, width});
+      } else {
+        int sn = sSrc(call->getArgOperand(0), 28);
+        int sm = sSrc(call->getArgOperand(1), 29);
+        emit("SSUB_B32", {30, sm, sn});
+        emit("PLT", {dstP, 64 + 2 * 30, width});
+      }
+      return;
+    }
+    auto it = cfgCmpMap().find(name.str());
+    check(it != cfgCmpMap().end(), "CFG VF: unexpected remat predicate");
+    emitPureRematVec(30, call->getArgOperand(0));
+    emitPureRematVec(31, call->getArgOperand(1));
+    auto* pCall = llvm::cast<llvm::CallInst>(canon(call->getArgOperand(2)));
+    auto pName = pCall->getCalledFunction()->getName();
+    int pWidth = pName.ends_with(".b32") ? 2 : pName.ends_with(".b16") ? 1 : 0;
+    uint32_t pat = *tryConstU32(pCall->getArgOperand(0));
+    emitP0(pWidth, pat);
+    emit(it->second, {dstP, 30, 31, 0});
+  }
+  int pSrc(Value v, int scratchP = 7) {
+    v = canon(v);
+    if (isRematPred(v)) {
+      rematPredInto(scratchP, v);
+      return scratchP;
+    }
+    auto it = predRA.vregOf.find(v);
+    check(it != predRA.vregOf.end(), "CFG VF: missing predicate register");
+    return predRA.regBase + predRA.color[it->second];
+  }
+  int pReg(Value v) { return pSrc(v, 7); }
+  int sDst(Value v) const {
+    v = canon(v);
+    auto it = scalarRA.vregOf.find(v);
+    check(it != scalarRA.vregOf.end(), "CFG VF: missing scalar dst register");
+    return scalarRA.color[it->second];
+  }
+  void emitAddConst(int dstSD, int baseSN, int64_t off) {
+    if (off == 0) {
+      if (baseSN != 64 + 2 * dstSD) emit("SMOV", {dstSD, baseSN, 1});
+    } else if (off > 0 && off < 256) {
+      emit("SADDI_B32", {dstSD, baseSN, off});
+    } else if (off < 0 && -off < 256) {
+      emit("SSUBI_B32", {dstSD, baseSN, -off});
+    } else {
+      uint32_t uoff = static_cast<uint32_t>(off);
+      if (auto hit = hoistedConst.find(uoff); hit != hoistedConst.end()) {
+        emit("SADD_B32", {dstSD, baseSN, 64 + 2 * hit->second});
+      } else {
+        int immSD = (dstSD == 30) ? 31 : 30;
+        loadImm(immSD, uoff);
+        emit("SADD_B32", {dstSD, baseSN, 64 + 2 * immSD});
+      }
+    }
+  }
+  int sSrc(Value v, int scratchSD = 28) {
+    v = canon(v);
+    if (auto c = tryConstU32(v)) {
+      if (auto hit = hoistedConst.find(*c); hit != hoistedConst.end())
+        return 64 + 2 * hit->second;
+      loadImm(scratchSD, *c);
+      return 64 + 2 * scratchSD;
+    }
+    if (rematScalarConstOff && isRematScalar(v)) {
+      auto [base, off] = decomposeConstOffset(v);
+      int baseSN = sSrc(base, scratchSD);
+      emitAddConst(scratchSD, baseSN, off);
+      return 64 + 2 * scratchSD;
+    }
+    if (auto it = argPBSlot.find(v); it != argPBSlot.end()) return 2 * it->second;
+    auto it = scalarRA.vregOf.find(v);
+    check(it != scalarRA.vregOf.end(), "CFG VF: missing scalar src register");
+    return 64 + 2 * scalarRA.color[it->second];
+  }
+  int sSrcHi(Value v, int scratchSD = 30) {
+    if (!v) { loadImm(scratchSD, 0); return 64 + 2 * scratchSD; }
+    if (auto it = constArgMap.find(v); it != constArgMap.end()) v = it->second;
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      uint32_t hi = static_cast<uint32_t>(ci->getZExtValue() >> 32);
+      if (auto hit = hoistedConst.find(hi); hit != hoistedConst.end())
+        return 64 + 2 * hit->second;
+      loadImm(scratchSD, hi);
+      return 64 + 2 * scratchSD;
+    }
+    if (llvm::isa<llvm::ZExtInst>(v)) {
+      loadImm(scratchSD, 0);
+      return 64 + 2 * scratchSD;
+    }
+    if (auto it = argPBHiSlot.find(v); it != argPBHiSlot.end()) return 2 * it->second;
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      int sc = sSrc(sel->getCondition(), 31);
+      int fHi = sSrcHi(sel->getFalseValue(), scratchSD);
+      if (fHi != 64 + 2 * scratchSD) emit("SMOV", {scratchSD, fHi, 1});
+      size_t brPos = curWord();
+      emit("SCBZI_U32_EQ", {sc, 0});
+      int tHi = sSrcHi(sel->getTrueValue(), scratchSD);
+      if (tHi != 64 + 2 * scratchSD) emit("SMOV", {scratchSD, tHi, 1});
+      patchWord(brPos, "SCBZI_U32_EQ", {sc, static_cast<int64_t>(curWord() - brPos)});
+      return 64 + 2 * scratchSD;
+    }
+    loadImm(scratchSD, 0);
+    return 64 + 2 * scratchSD;
+  }
+  int memBase(Value ptr, int scratchSD = 29) {
+    ptr = canon(ptr);
+    if (auto c = tryConstU32(ptr)) {
+      if (auto hit = hoistedConst.find(*c); hit != hoistedConst.end())
+        return 32 + hit->second;
+      loadImm(scratchSD, *c);
+      return 32 + scratchSD;
+    }
+    if (rematScalarConstOff && isRematScalar(ptr)) {
+      auto [base, off] = decomposeConstOffset(ptr);
+      int baseReg = memBase(base, scratchSD);
+      if (off == 0) return baseReg;
+      int baseSN = baseReg < 32 ? 2 * baseReg : 64 + 2 * (baseReg - 32);
+      emitAddConst(scratchSD, baseSN, off);
+      return 32 + scratchSD;
+    }
+    if (auto it = promotedBasePtr.find(ptr); it != promotedBasePtr.end()) return 32 + it->second;
+    if (auto it = argPBSlot.find(ptr); it != argPBSlot.end()) return it->second;
+    auto it = scalarRA.vregOf.find(ptr);
+    check(it != scalarRA.vregOf.end(), "CFG VF: missing pointer base register");
+    return 32 + scalarRA.color[it->second];
+  }
+  std::pair<int, int64_t> resolveMemAddr(Value ptr, Value offArg, int scratchSD = 29,
+                                         bool allowScaledImm = true) {
+    ptr = canon(ptr);
+    auto offC = tryConstU32(offArg);
+    if (offC && allowScaledImm) {
+      if (options.foldMemOffsets) {
+        if (auto ptrC = tryConstU32(ptr)) {
+          uint32_t fullAddr = *ptrC + *offC;
+          if (auto hit = hoistedConst.find(fullAddr); hit != hoistedConst.end()) {
+            return {32 + hit->second, 0};
+          }
+          if (scratchSD == 29 && scratch29Val.has_value() && fullAddr >= *scratch29Val) {
+            uint32_t diff = fullAddr - *scratch29Val;
+            if ((diff % 32 == 0) && (diff / 32 < 128)) {
+              return {32 + 29, static_cast<int64_t>(diff / 32)};
+            }
+          }
+          loadImm(scratchSD, fullAddr);
+          if (scratchSD == 29) scratch29Val = fullAddr;
+          return {32 + scratchSD, 0};
+        }
+        if (isFoldableMemGEP(ptr)) {
+          auto [base, gepOff] = decomposeConstOffset(ptr);
+          int64_t totalOff = int64_t(*offC) + gepOff;
+          if (totalOff >= 0 && (totalOff % 32 == 0) && (totalOff / 32 < 128)) {
+            return {memBase(base, scratchSD), totalOff / 32};
+          }
+        }
+      }
+      if (rematScalarConstOff && isRematScalar(ptr)) {
+        auto [base, gepOff] = decomposeConstOffset(ptr);
+        int64_t totalOff = int64_t(*offC) + gepOff;
+        if (totalOff >= 0 && (totalOff % 32 == 0) && (totalOff / 32 < 128)) {
+          return {memBase(base, scratchSD), totalOff / 32};
+        }
+      }
+      if ((*offC % 32 == 0) && (*offC / 32 < 128)) {
+        return {memBase(ptr, scratchSD), int64_t(*offC / 32)};
+      }
+    }
+    if (offC && *offC == 0) {
+      return {memBase(ptr, scratchSD), 0};
+    }
+    int base = memBase(ptr, scratchSD);
+    int offSN = sSrc(offArg, 28);
+    int baseSN = base < 32 ? 2 * base : 64 + 2 * (base - 32);
+    emit("SADD_B32", {scratchSD, baseSN, offSN});
+    return {32 + scratchSD, 0};
+  }
+
+  void emitScalarCopy(int dstSD, Value src) {
+    src = canon(src);
+    if (auto c = tryConstU32(src)) {
+      loadImm(dstSD, *c);
+      return;
+    }
+    int sn = sSrc(src, 31);
+    if (sn == 64 + 2 * dstSD) return;
+    emit("SMOV", {dstSD, sn, 1});
+  }
+
+  void emitEdgeCopies(const llvm::BasicBlock* from, const llvm::BasicBlock* to,
+                      const llvm::PHINode* skipPhi = nullptr,
+                      const std::unordered_set<const llvm::PHINode*>* skipPhis = nullptr) {
+    struct VCopy { int dst; int src; };
+    struct VRemat { int dst; Value src; };
+    struct PCopy { int dst; int src; };
+    struct PRemat { int dst; Value src; };
+    struct SCopy { int dst; Value src; int srcLocal; };
+    std::vector<VCopy> vcopies;
+    std::vector<VRemat> vremats;
+    std::vector<PCopy> pcopies;
+    std::vector<PRemat> premats;
+    std::vector<SCopy> scopies;
+
+    for (const auto& phi : to->phis()) {
+      if (&phi == skipPhi || (skipPhis && skipPhis->count(&phi))) continue;
+      int idx = phi.getBasicBlockIndex(from);
+      if (idx < 0) continue;
+      Value inc = canon(phi.getIncomingValue(idx));
+      if (llvm::isa<llvm::UndefValue>(inc)) continue;
+      Bank b = classifyDef(phi);
+      if (b == Bank::Vec) {
+        int d = vDst(&phi);
+        if (isRematVec(inc)) {
+          vremats.push_back({d, inc});
+        } else {
+          int s = vDst(inc);
+          if (d != s) vcopies.push_back({d, s});
+        }
+      } else if (b == Bank::Pred) {
+        int d = pDst(&phi);
+        if (isRematPred(inc)) {
+          premats.push_back({d, inc});
+        } else {
+          int s = pDst(inc);
+          if (d != s) pcopies.push_back({d, s});
+        }
+      } else if (b == Bank::Scalar) {
+        int d = sDst(&phi);
+        int sLocal = -1;
+        if (!tryConstU32(inc).has_value() && !isRematScalar(inc) && !argPBSlot.count(inc)) {
+          auto it = scalarRA.vregOf.find(inc);
+          if (it != scalarRA.vregOf.end()) sLocal = scalarRA.color[it->second];
+        }
+        if (sLocal == d) continue;
+        scopies.push_back({d, inc, sLocal});
+      }
+    }
+
+    while (!vcopies.empty()) {
+      bool progressed = false;
+      for (size_t i = 0; i < vcopies.size(); ++i) {
+        bool readByOther = false;
+        for (size_t j = 0; j < vcopies.size(); ++j)
+          if (i != j && vcopies[j].src == vcopies[i].dst) { readByOther = true; break; }
+        if (!readByOther) {
+          emit("VMOV", {vcopies[i].dst, vcopies[i].src});
+          vcopies.erase(vcopies.begin() + i);
+          progressed = true;
+          break;
+        }
+      }
+      if (!progressed) {
+        std::bitset<32> busy;
+        for (auto& c : vcopies) { busy.set(c.dst); busy.set(c.src); }
+        int tmp = -1;
+        for (int r = 31; r >= 0; --r) if (!busy.test(r)) { tmp = r; break; }
+        check(tmp >= 0, "CFG VF: no scratch vector register for PHI cycle");
+        int saved = vcopies[0].src;
+        emit("VMOV", {tmp, saved});
+        for (auto& c : vcopies) if (c.src == saved) c.src = tmp;
+      }
+    }
+    for (const auto& r : vremats) {
+      int tmp = vSrc(r.src, 0);
+      emit("VMOV", {r.dst, tmp});
+    }
+
+    while (!pcopies.empty()) {
+      bool progressed = false;
+      for (size_t i = 0; i < pcopies.size(); ++i) {
+        bool readByOther = false;
+        for (size_t j = 0; j < pcopies.size(); ++j)
+          if (i != j && pcopies[j].src == pcopies[i].dst) { readByOther = true; break; }
+        if (!readByOther) {
+          emit("PAND", {pcopies[i].dst, pcopies[i].src, pcopies[i].src, pcopies[i].src});
+          pcopies.erase(pcopies.begin() + i);
+          progressed = true;
+          break;
+        }
+      }
+      if (!progressed) {
+        int saved = pcopies[0].src;
+        emit("PAND", {0, saved, saved, saved});
+        for (auto& c : pcopies) if (c.src == saved) c.src = 0;
+      }
+    }
+    for (const auto& r : premats) {
+      rematPredInto(r.dst, r.src);
+    }
+
+    while (!scopies.empty()) {
+      bool progressed = false;
+      for (size_t i = 0; i < scopies.size(); ++i) {
+        bool readByOther = false;
+        for (size_t j = 0; j < scopies.size(); ++j)
+          if (i != j && scopies[j].srcLocal == scopies[i].dst) { readByOther = true; break; }
+        if (!readByOther) {
+          if (scopies[i].srcLocal == 31) emit("SMOV", {scopies[i].dst, 64 + 2 * 31, 1});
+          else emitScalarCopy(scopies[i].dst, scopies[i].src);
+          scopies.erase(scopies.begin() + i);
+          progressed = true;
+          break;
+        }
+      }
+      if (!progressed) {
+        int saved = scopies[0].srcLocal;
+        emit("SMOV", {31, 64 + 2 * saved, 1});
+        for (auto& c : scopies) if (c.srcLocal == saved) c.srcLocal = 31;
+      }
+    }
+  }
+
+  bool needsEdgeCopies(const llvm::BasicBlock* from, const llvm::BasicBlock* to) const {
+    for (const auto& phi : to->phis()) {
+      int idx = phi.getBasicBlockIndex(from);
+      if (idx < 0) continue;
+      Value inc = canon(phi.getIncomingValue(idx));
+      if (llvm::isa<llvm::UndefValue>(inc)) continue;
+      Bank b = classifyDef(phi);
+      if (b == Bank::Vec) {
+        if (isRematVec(inc)) return true;
+        if (vDst(&phi) != vDst(inc)) return true;
+      }
+      if (b == Bank::Pred) {
+        if (isRematPred(inc)) return true;
+        if (pDst(&phi) != pDst(inc)) return true;
+      }
+      if (b == Bank::Scalar) {
+        int d = sDst(&phi);
+        if (tryConstU32(inc).has_value() || isRematScalar(inc) || argPBSlot.count(inc)) return true;
+        auto it = scalarRA.vregOf.find(inc);
+        if (it == scalarRA.vregOf.end() || scalarRA.color[it->second] != d) return true;
+      }
+    }
+    return false;
+  }
+
+  void lowerScalarInst(const llvm::Instruction& inst) {
+    if (classifyDef(inst) != Bank::Scalar) return;
+    int dst = sDst(&inst);
+
+    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+      Value baseVal = gep->getPointerOperand();
+      auto baseConst = tryConstU32(baseVal);
+      int64_t constOff = baseConst ? static_cast<int64_t>(*baseConst) : 0;
+      bool hasBaseReg = !baseConst.has_value();
+
+      struct DynTerm { Value idxV; uint64_t elemSize; };
+      std::vector<DynTerm> dynTerms;
+      llvm::Type* curTy = gep->getSourceElementType();
+      for (unsigned i = 0; i < gep->getNumIndices(); ++i) {
+        Value idxV = gep->getOperand(1 + i);
+        uint64_t elemSize = (i == 0) ? dl.getTypeAllocSize(curTy) : 0;
+        if (i > 0) {
+          if (auto* st = llvm::dyn_cast<llvm::StructType>(curTy)) {
+            unsigned field = static_cast<unsigned>(llvm::cast<llvm::ConstantInt>(idxV)->getZExtValue());
+            constOff += static_cast<int64_t>(dl.getStructLayout(st)->getElementOffset(field));
+            curTy = st->getElementType(field);
+            continue;
+          }
+          curTy = llvm::GetElementPtrInst::getTypeAtIndex(curTy, const_cast<llvm::Value*>(idxV));
+          elemSize = dl.getTypeAllocSize(curTy);
+        }
+        if (auto c = tryConstU32(idxV)) {
+          constOff += static_cast<int64_t>(static_cast<int32_t>(*c)) * static_cast<int64_t>(elemSize);
+        } else {
+          dynTerms.push_back({idxV, elemSize});
+        }
+      }
+
+      auto emitScaleTerm = [&](const DynTerm& dt) -> int {
+        int sn = sSrc(dt.idxV, 28);
+        if (dt.elemSize == 1) return sn;
+        if (dt.elemSize && (dt.elemSize & (dt.elemSize - 1)) == 0) {
+          unsigned sh = __builtin_ctzll(dt.elemSize);
+          emit("SSHLI_B32", {29, sn, static_cast<int64_t>(sh)});
+          return 64 + 2 * 29;
+        }
+        if (dt.elemSize < 256) {
+          emit("SMULI_B32", {29, sn, static_cast<int64_t>(dt.elemSize)});
+          return 64 + 2 * 29;
+        }
+        uint32_t es = static_cast<uint32_t>(dt.elemSize);
+        int esSN = 64 + 2 * 30;
+        if (auto hit = hoistedConst.find(es); hit != hoistedConst.end())
+          esSN = 64 + 2 * hit->second;
+        else
+          loadImm(30, es);
+        emit("SMUL_B32", {29, sn, esSN});
+        return 64 + 2 * 29;
+      };
+
+      // Fast 3-operand path for the common 1-dynamic-index GEP (avoids SMOV + SADD).
+      if (dynTerms.size() == 1) {
+        int termSN = emitScaleTerm(dynTerms[0]);
+        if (hasBaseReg) {
+          int baseSN = sSrc(baseVal, 31);
+          emit("SADD_B32", {dst, baseSN, termSN});
+          if (constOff != 0) emitAddConst(dst, 64 + 2 * dst, constOff);
+        } else if (constOff == 0) {
+          if (termSN != 64 + 2 * dst) emit("SMOV", {dst, termSN, 1});
+        } else {
+          emitAddConst(dst, termSN, constOff);
+        }
+        return;
+      }
+
+      bool aliasIdx = false;
+      for (const auto& dt : dynTerms) {
+        Value idxV = canon(dt.idxV);
+        auto it = scalarRA.vregOf.find(idxV);
+        if (it != scalarRA.vregOf.end() && scalarRA.color[it->second] == dst) aliasIdx = true;
+      }
+      int curSD = aliasIdx ? 31 : dst;
+      bool initialized = false;
+      if (hasBaseReg) {
+        emitScalarCopy(curSD, baseVal);
+        initialized = true;
+      }
+      for (const auto& dt : dynTerms) {
+        int termSN = emitScaleTerm(dt);
+        if (!initialized) {
+          emit("SMOV", {curSD, termSN, 1});
+          initialized = true;
+        } else {
+          emit("SADD_B32", {curSD, 64 + 2 * curSD, termSN});
+        }
+      }
+      if (!initialized) {
+        loadImm(curSD, static_cast<uint32_t>(constOff));
+      } else if (constOff != 0) {
+        emitAddConst(curSD, 64 + 2 * curSD, constOff);
+      }
+      if (curSD != dst) emit("SMOV", {dst, 64 + 2 * curSD, 1});
+      return;
+    }
+
+    if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(&inst)) {
+      int sn = sSrc(ze->getOperand(0), 28);
+      unsigned bits = ze->getSrcTy()->getIntegerBitWidth();
+      auto bit = boundedZeroExt.find(ze->getOperand(0));
+      bool alreadyZeroExt = (bit != boundedZeroExt.end() && bit->second <= bits);
+      if (bits < 32 && !alreadyZeroExt) {
+        uint32_t mask = (1u << bits) - 1u;
+        int maskSN = 64 + 2 * 29;
+        if (auto hit = hoistedConst.find(mask); hit != hoistedConst.end())
+          maskSN = 64 + 2 * hit->second;
+        else
+          loadImm(29, mask);
+        emit("SAND_B32", {dst, sn, maskSN});
+      } else if (sn != 64 + 2 * dst) {
+        emit("SMOV", {dst, sn, 1});
+      }
+      return;
+    }
+    if (auto* se = llvm::dyn_cast<llvm::SExtInst>(&inst)) {
+      int sn = sSrc(se->getOperand(0), 28);
+      unsigned bits = se->getSrcTy()->getIntegerBitWidth();
+      if (bits < 32) {
+        int sh = 32 - static_cast<int>(bits);
+        emit("SSHLI_B32", {dst, sn, sh});
+        emit("SSHRI_I32", {dst, 64 + 2 * dst, sh});
+      } else if (sn != 64 + 2 * dst) {
+        emit("SMOV", {dst, sn, 1});
+      }
+      return;
+    }
+    if (auto* tr = llvm::dyn_cast<llvm::TruncInst>(&inst)) {
+      int sn = sSrc(tr->getOperand(0), 28);
+      unsigned bits = tr->getDestTy()->getIntegerBitWidth();
+      auto bit = boundedZeroExt.find(tr->getOperand(0));
+      bool alreadyFits = (bit != boundedZeroExt.end() && bit->second <= bits);
+      if (bits < 32 && !alreadyFits) {
+        uint32_t mask = (1u << bits) - 1u;
+        int maskSN = 64 + 2 * 29;
+        if (auto hit = hoistedConst.find(mask); hit != hoistedConst.end())
+          maskSN = 64 + 2 * hit->second;
+        else
+          loadImm(29, mask);
+        emit("SAND_B32", {dst, sn, maskSN});
+      } else if (sn != 64 + 2 * dst) {
+        emit("SMOV", {dst, sn, 1});
+      }
+      return;
+    }
+    if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+      auto opc = bin->getOpcode();
+      auto c0 = tryConstU32(bin->getOperand(0));
+      auto c1 = tryConstU32(bin->getOperand(1));
+      if (opc == llvm::Instruction::Add) {
+        if (c1 && *c1 < 256) {
+          int sn = sSrc(bin->getOperand(0), 28);
+          if (*c1 == 0) { if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1}); }
+          else emit("SADDI_B32", {dst, sn, static_cast<int64_t>(*c1)});
+        } else if (c0 && *c0 < 256) {
+          int sn = sSrc(bin->getOperand(1), 28);
+          if (*c0 == 0) { if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1}); }
+          else emit("SADDI_B32", {dst, sn, static_cast<int64_t>(*c0)});
+        } else {
+          int sn = sSrc(bin->getOperand(0), 28);
+          emit("SADD_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+        }
+      } else if (opc == llvm::Instruction::Sub) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        if (c1 && *c1 < 256) {
+          if (*c1 == 0) { if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1}); }
+          else emit("SSUBI_B32", {dst, sn, static_cast<int64_t>(*c1)});
+        } else {
+          emit("SSUB_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+        }
+      } else if (opc == llvm::Instruction::Mul) {
+        auto emitMulConst = [&](Value varOp, uint32_t k) {
+          if (k == 0) {
+            loadImm(dst, 0);
+          } else {
+            int sn = sSrc(varOp, 28);
+            if (k == 1) {
+              if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1});
+            } else if ((k & (k - 1)) == 0) {
+              emit("SSHLI_B32", {dst, sn, static_cast<int64_t>(__builtin_ctz(k))});
+            } else {
+              emit("SMULI_B32", {dst, sn, static_cast<int64_t>(k)});
+            }
+          }
+        };
+        if (c1 && (*c1 < 256 || (*c1 != 0 && (*c1 & (*c1 - 1)) == 0))) {
+          emitMulConst(bin->getOperand(0), *c1);
+        } else if (c0 && (*c0 < 256 || (*c0 != 0 && (*c0 & (*c0 - 1)) == 0))) {
+          emitMulConst(bin->getOperand(1), *c0);
+        } else {
+          int sn = sSrc(bin->getOperand(0), 28);
+          emit("SMUL_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+        }
+      } else if (opc == llvm::Instruction::Shl) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        if (c1 && *c1 < 32) emit("SSHLI_B32", {dst, sn, static_cast<int64_t>(*c1)});
+        else emit("SSHL_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+      } else if (opc == llvm::Instruction::LShr) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        if (bin->getType()->isIntegerTy(64) &&
+            !llvm::isa<llvm::ZExtInst>(bin->getOperand(0))) {
+          int hiSN = sSrcHi(bin->getOperand(0), 30);
+          if (c1) {
+            uint32_t s = *c1 & 63u;
+            if (s == 0) {
+              if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1});
+            } else if (s == 32) {
+              emit("SMOV", {dst, hiSN, 1});
+            } else if (s > 32) {
+              emit("SSHRI_U32", {dst, hiSN, static_cast<int64_t>(s - 32)});
+            } else {
+              emit("SSHRI_U32", {31, sn, static_cast<int64_t>(s)});
+              emit("SSHLI_B32", {30, hiSN, static_cast<int64_t>(32 - s)});
+              emit("SOR_B32", {dst, 64 + 2 * 31, 64 + 2 * 30});
+            }
+          } else {
+            int shSN = sSrc(bin->getOperand(1), 29);
+            loadImm(31, 32);
+            emit("SCMP_U32_GE", {31, shSN, 64 + 2 * 31});
+            size_t brLt32 = curWord();
+            emit("SCBZI_U32_EQ", {64 + 2 * 31, 0});
+            // sh >= 32: res_lo = hi >> (sh - 32)
+            emit("SSUBI_B32", {31, shSN, 32});
+            emit("SSHR_U32", {dst, hiSN, 64 + 2 * 31});
+            size_t brDone1 = curWord();
+            emit("SJUMPI", {0});
+            // sh < 32
+            patchWord(brLt32, "SCBZI_U32_EQ", {64 + 2 * 31, static_cast<int64_t>(curWord() - brLt32)});
+            size_t brShZero = curWord();
+            emit("SCBZI_U32_EQ", {shSN, 0});
+            // 0 < sh < 32: res_lo = (lo >> sh) | (hi << (32 - sh))
+            emit("SSHR_U32", {31, sn, shSN});
+            loadImm(28, 32);
+            emit("SSUB_B32", {28, 64 + 2 * 28, shSN});
+            emit("SSHL_B32", {30, hiSN, 64 + 2 * 28});
+            emit("SOR_B32", {dst, 64 + 2 * 31, 64 + 2 * 30});
+            size_t brDone2 = curWord();
+            emit("SJUMPI", {0});
+            // sh == 0: res_lo = lo
+            patchWord(brShZero, "SCBZI_U32_EQ", {shSN, static_cast<int64_t>(curWord() - brShZero)});
+            if (sn != 64 + 2 * dst) emit("SMOV", {dst, sn, 1});
+            patchWord(brDone1, "SJUMPI", {static_cast<int64_t>(curWord() - brDone1)});
+            patchWord(brDone2, "SJUMPI", {static_cast<int64_t>(curWord() - brDone2)});
+          }
+        } else if (c1 && *c1 < 32) {
+          emit("SSHRI_U32", {dst, sn, static_cast<int64_t>(*c1)});
+        } else {
+          emit("SSHR_U32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+        }
+      } else if (opc == llvm::Instruction::AShr) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        if (c1 && *c1 < 32) emit("SSHRI_I32", {dst, sn, static_cast<int64_t>(*c1)});
+        else emit("SSHR_I32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+      } else if (opc == llvm::Instruction::And) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        emit("SAND_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+      } else if (opc == llvm::Instruction::Or) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        emit("SOR_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+      } else if (opc == llvm::Instruction::Xor) {
+        int sn = sSrc(bin->getOperand(0), 28);
+        emit("SXOR_B32", {dst, sn, sSrc(bin->getOperand(1), 29)});
+      } else {
+        check(false, "CFG VF: unsupported scalar binary op");
+      }
+      unsigned bits = bin->getType()->getIntegerBitWidth();
+      if (bits < 32 && opc != llvm::Instruction::And) {
+        auto bit = boundedZeroExt.find(&inst);
+        if (bit == boundedZeroExt.end() || bit->second > bits) {
+          uint32_t mask = (1u << bits) - 1u;
+          int maskSN = 64 + 2 * 29;
+          if (auto hit = hoistedConst.find(mask); hit != hoistedConst.end())
+            maskSN = 64 + 2 * hit->second;
+          else
+            loadImm(29, mask);
+          emit("SAND_B32", {dst, 64 + 2 * dst, maskSN});
+        }
+      }
+      return;
+    }
+    if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+      int sn = sSrc(cmp->getOperand(0), 28);
+      int sm = sSrc(cmp->getOperand(1), 29);
+      const char* opc = nullptr;
+      switch (cmp->getPredicate()) {
+        case llvm::CmpInst::ICMP_EQ:  opc = "SCMP_U32_EQ"; break;
+        case llvm::CmpInst::ICMP_NE:  opc = "SCMP_U32_NE"; break;
+        case llvm::CmpInst::ICMP_ULT: opc = "SCMP_U32_LT"; break;
+        case llvm::CmpInst::ICMP_ULE: opc = "SCMP_U32_LE"; break;
+        case llvm::CmpInst::ICMP_UGT: opc = "SCMP_U32_GT"; break;
+        case llvm::CmpInst::ICMP_UGE: opc = "SCMP_U32_GE"; break;
+        case llvm::CmpInst::ICMP_SLT: opc = "SCMP_I32_LT"; break;
+        case llvm::CmpInst::ICMP_SLE: opc = "SCMP_I32_LE"; break;
+        case llvm::CmpInst::ICMP_SGT: opc = "SCMP_I32_GT"; break;
+        case llvm::CmpInst::ICMP_SGE: opc = "SCMP_I32_GE"; break;
+        default: check(false, "CFG VF: unsupported icmp predicate");
+      }
+      emit(opc, {dst, sn, sm});
+      return;
+    }
+    if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      int sc = sSrc(sel->getCondition(), 28);
+      if (sc == 64 + 2 * dst) {
+        emit("SMOV", {31, sc, 1});
+        sc = 64 + 2 * 31;
+      }
+      Value tv = canon(sel->getTrueValue());
+      Value fv = canon(sel->getFalseValue());
+      auto tvIt = scalarRA.vregOf.find(tv);
+      bool dstIsTrue = (tvIt != scalarRA.vregOf.end() && scalarRA.color[tvIt->second] == dst &&
+                        !tryConstU32(tv) && !argPBSlot.count(tv));
+      if (dstIsTrue) {
+        // dst already holds trueValue; only overwrite with falseValue when cond == 0.
+        size_t brPos = curWord();
+        emit("SCBZI_U32_NE", {sc, 0});
+        emitScalarCopy(dst, fv);
+        size_t endPos = curWord();
+        patchWord(brPos, "SCBZI_U32_NE", {sc, static_cast<int64_t>(endPos - brPos)});
+      } else {
+        emitScalarCopy(dst, fv);
+        size_t brPos = curWord();
+        emit("SCBZI_U32_EQ", {sc, 0});
+        emitScalarCopy(dst, tv);
+        size_t endPos = curWord();
+        patchWord(brPos, "SCBZI_U32_EQ", {sc, static_cast<int64_t>(endPos - brPos)});
+      }
+      return;
+    }
+    if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+      auto iid = call->getCalledFunction() ? call->getCalledFunction()->getIntrinsicID()
+                                           : llvm::Intrinsic::not_intrinsic;
+      if (iid == llvm::Intrinsic::umin || iid == llvm::Intrinsic::umax ||
+          iid == llvm::Intrinsic::smin || iid == llvm::Intrinsic::smax) {
+        int sa = sSrc(call->getArgOperand(0), 28);
+        int sb = sSrc(call->getArgOperand(1), 29);
+        const char* cmpOp = iid == llvm::Intrinsic::umin ? "SCMP_U32_LT"
+                          : iid == llvm::Intrinsic::umax ? "SCMP_U32_GT"
+                          : iid == llvm::Intrinsic::smin ? "SCMP_I32_LT" : "SCMP_I32_GT";
+        emit(cmpOp, {30, sa, sb});
+        if (sa == 64 + 2 * dst) {
+          size_t brPos = curWord();
+          emit("SCBZI_U32_NE", {64 + 2 * 30, 0});
+          if (sb != 64 + 2 * dst) emit("SMOV", {dst, sb, 1});
+          patchWord(brPos, "SCBZI_U32_NE", {64 + 2 * 30, static_cast<int64_t>(curWord() - brPos)});
+        } else {
+          if (sb != 64 + 2 * dst) emit("SMOV", {dst, sb, 1});
+          size_t brPos = curWord();
+          emit("SCBZI_U32_EQ", {64 + 2 * 30, 0});
+          if (sa != 64 + 2 * dst) emit("SMOV", {dst, sa, 1});
+          patchWord(brPos, "SCBZI_U32_EQ", {64 + 2 * 30, static_cast<int64_t>(curWord() - brPos)});
+        }
+        return;
+      }
+      if (iid == llvm::Intrinsic::usub_sat) {
+        int sa = sSrc(call->getArgOperand(0), 28);
+        int sb = sSrc(call->getArgOperand(1), 29);
+        emit("SCMP_U32_GT", {30, sa, sb});
+        if (sa == 64 + 2 * dst || sb == 64 + 2 * dst) {
+          emit("SSUB_B32", {31, sa, sb});
+          emit("SMOV", {dst, 0, 1});
+          size_t brPos = curWord();
+          emit("SCBZI_U32_EQ", {64 + 2 * 30, 0});
+          emit("SMOV", {dst, 64 + 2 * 31, 1});
+          patchWord(brPos, "SCBZI_U32_EQ", {64 + 2 * 30, static_cast<int64_t>(curWord() - brPos)});
+        } else {
+          emit("SMOV", {dst, 0, 1});
+          size_t brPos = curWord();
+          emit("SCBZI_U32_EQ", {64 + 2 * 30, 0});
+          emit("SSUB_B32", {dst, sa, sb});
+          patchWord(brPos, "SCBZI_U32_EQ", {64 + 2 * 30, static_cast<int64_t>(curWord() - brPos)});
+        }
+        return;
+      }
+    }
+    if (auto* uo = llvm::dyn_cast<llvm::UnaryOperator>(&inst)) {
+      if (uo->getOpcode() == llvm::Instruction::FNeg && uo->getType()->isFloatTy()) {
+        int sn = sSrc(uo->getOperand(0), 28);
+        loadImm(29, 0x80000000u);
+        emit("SXOR_B32", {dst, sn, 64 + 2 * 29});
+        return;
+      }
+    }
+    check(false, "CFG VF: unsupported scalar instruction " + std::string(inst.getOpcodeName()));
+  }
+
+  int loadU32Src(uint32_t val, int scratchSD) {
+    if (auto hit = hoistedConst.find(val); hit != hoistedConst.end())
+      return 64 + 2 * hit->second;
+    loadImm(scratchSD, val);
+    return 64 + 2 * scratchSD;
+  }
+
+  void lowerScalarFP(const llvm::Instruction& inst) {
+    int vd = vDst(&inst);
+    int pg = getAllTrueB32Pred();
+    if (auto* uo = llvm::dyn_cast<llvm::UnaryOperator>(&inst)) {
+      check(uo->getOpcode() == llvm::Instruction::FNeg && uo->getType()->isFloatTy(),
+            "CFG VF: unsupported scalar FP unary op");
+      emit("VNEG_F32", {vd, vReg(uo->getOperand(0)), pg});
+      return;
+    }
+    auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+    check(bin && bin->getType()->isFloatTy(), "CFG VF: unsupported scalar FP op");
+    Value a = canon(bin->getOperand(0)), b = canon(bin->getOperand(1));
+    bool aVec = vecRA.vregOf.count(a) > 0;
+    bool bVec = vecRA.vregOf.count(b) > 0;
+    auto opc = bin->getOpcode();
+    // Fold fsub(a, constFP) -> VADDS(a, -constFP), avoiding VBR + scratch reg.
+    if (opc == llvm::Instruction::FSub && !bVec) {
+      if (auto cb = tryConstU32(b)) {
+        uint32_t negBits = *cb ^ 0x80000000u;
+        if (aVec) {
+          emit("VADDS", {vd, vReg(a), loadU32Src(negBits, 28), pg});
+        } else {
+          emit("VBR", {vd, sSrc(a, 28), 2});
+          emit("VADDS", {vd, vd, loadU32Src(negBits, 29), pg});
+        }
+        return;
+      }
+    }
+    if ((opc == llvm::Instruction::FAdd || opc == llvm::Instruction::FMul) && (!aVec || !bVec)) {
+      const char* sop = (opc == llvm::Instruction::FAdd) ? "VADDS" : "VMULS";
+      if (aVec && !bVec) {
+        emit(sop, {vd, vReg(a), sSrc(b, 28), pg});
+      } else if (!aVec && bVec) {
+        emit(sop, {vd, vReg(b), sSrc(a, 28), pg});
+      } else {
+        emit("VBR", {vd, sSrc(a, 28), 2});
+        emit(sop, {vd, vd, sSrc(b, 29), pg});
+      }
+      return;
+    }
+    const char* vop = opc == llvm::Instruction::FAdd ? "VADD"
+                    : opc == llvm::Instruction::FSub ? "VSUB"
+                    : opc == llvm::Instruction::FMul ? "VMUL" : "VDIV";
+    if (aVec && bVec) {
+      emit(vop, {vd, vReg(a), vReg(b), pg, 7});
+      return;
+    }
+    if (aVec && !bVec) {
+      int va = vReg(a);
+      int vb = (vd != va) ? vd : scalarFPScratchReg.at(&inst);
+      emit("VBR", {vb, sSrc(b, 28), 2});
+      emit(vop, {vd, va, vb, pg, 7});
+      return;
+    }
+    if (!aVec && bVec) {
+      int vb = vReg(b);
+      int va = (vd != vb) ? vd : scalarFPScratchReg.at(&inst);
+      emit("VBR", {va, sSrc(a, 28), 2});
+      emit(vop, {vd, va, vb, pg, 7});
+      return;
+    }
+    // Both operands are scalar (non-const FSub or FDiv): reuse vd for a, 1 dead/scratch reg for b.
+    int vtmp = scalarFPScratchReg.at(&inst);
+    emit("VBR", {vd, sSrc(a, 28), 2});
+    emit("VBR", {vtmp, sSrc(b, 29), 2});
+    emit(vop, {vd, vd, vtmp, pg, 7});
+  }
+
+  void lowerVectorSelect(const llvm::SelectInst& sel) {
+    check(sel.getCondition()->getType()->isIntegerTy(1),
+          "CFG VF: vector select requires scalar i1 condition");
+    int dst = vDst(&sel);
+    int sc = sSrc(sel.getCondition(), 28);
+    int vt = vReg(sel.getTrueValue());
+    int vf = vReg(sel.getFalseValue());
+    if (dst == vt) {
+      size_t brPos = curWord();
+      emit("SCBZI_U32_NE", {sc, 0});
+      if (dst != vf) emit("VMOV", {dst, vf});
+      patchWord(brPos, "SCBZI_U32_NE", {sc, static_cast<int64_t>(curWord() - brPos)});
+    } else {
+      if (dst != vf) emit("VMOV", {dst, vf});
+      size_t brPos = curWord();
+      emit("SCBZI_U32_EQ", {sc, 0});
+      if (dst != vt) emit("VMOV", {dst, vt});
+      patchWord(brPos, "SCBZI_U32_EQ", {sc, static_cast<int64_t>(curWord() - brPos)});
+    }
+  }
+
+  void lowerCall(const llvm::CallInst& inst) {
+    auto* callee = inst.getCalledFunction();
+    check(callee != nullptr, "CFG VF: indirect call");
+    auto iid = callee->getIntrinsicID();
+    if (iid == llvm::Intrinsic::lifetime_start || iid == llvm::Intrinsic::lifetime_end ||
+        iid == llvm::Intrinsic::assume || iid == llvm::Intrinsic::experimental_noalias_scope_decl ||
+        iid == llvm::Intrinsic::dbg_value || iid == llvm::Intrinsic::dbg_declare ||
+        iid == llvm::Intrinsic::dbg_assign)
+      return;
+    if (iid == llvm::Intrinsic::umin || iid == llvm::Intrinsic::umax ||
+        iid == llvm::Intrinsic::smin || iid == llvm::Intrinsic::smax ||
+        iid == llvm::Intrinsic::usub_sat) {
+      lowerScalarInst(inst);
+      return;
+    }
+
+    auto fullName = callee->getName();
+    check(fullName.consume_front("llvm.hivm."), "CFG VF: unsupported call " + callee->getName().str());
+    const std::string op = fullName.str();
+    auto arg = [&](unsigned i) { return inst.getArgOperand(i); };
+    auto imm = [&](unsigned i) -> uint32_t {
+      auto c = tryConstU32(arg(i));
+      check(c.has_value(), "CFG VF: expected constant operand in " + op);
+      return *c;
+    };
+
+    if (isRematVec(&inst) || isRematPred(&inst)) return;
+    if (op == "mem.bar.vv.all") {
+      emit("SMEM_BAR_VV_ALL", {});
+      bbStored.clear();
+      return;
+    }
+
+    if (op == "pset.b32" || op == "pset.b16" || op == "pset.b8") {
+      int width = op == "pset.b32" ? 2 : op == "pset.b16" ? 1 : 0;
+      int dstP = pDst(&inst);
+      emit("PSET", {dstP, imm(0), width});
+      if (fusedNarrowPred.count(&inst)) emit("PUNPACK", {dstP, dstP, 0});
+      else if (uniqueEntryAllTrueB32.count(&inst)) allTrueB32Pred = dstP;
+      return;
+    }
+    if (op == "pge.b32" || op == "pge.b16" || op == "pge.b8") {
+      int width = op == "pge.b32" ? 2 : op == "pge.b16" ? 1 : 0;
+      auto a0 = tryConstU32(arg(0)), a1 = tryConstU32(arg(1));
+      if (a0 && a1 && *a0 == 0 && *a1 == 0) {
+        emit("PSET", {pDst(&inst), 0, width});
+      } else {
+        int sn = sSrc(arg(0), 28);
+        int sm = sSrc(arg(1), 29);
+        emit("SSUB_B32", {30, sm, sn});
+        emit("PLT", {pDst(&inst), 64 + 2 * 30, width});
+      }
+      return;
+    }
+    if (op == "pand.z") {
+      int p0 = pSrc(arg(0), 7);
+      int p1 = pSrc(arg(1), 0);
+      int pm = pSrc(arg(2), (p0 == 7 || p1 == 7) ? 0 : 7);
+      emit("PAND", {pDst(&inst), p0, p1, pm});
+      return;
+    }
+    if (op == "pnot.z") {
+      int p0 = pSrc(arg(0), 7);
+      int pm = pSrc(arg(1), 0);
+      emit("PNOT", {pDst(&inst), p0, pm});
+      return;
+    }
+
+    if (fullName.starts_with("vldsx1.")) {
+      uint32_t dist = imm(2);
+      if (auto addr = tryStaticUBAddr(arg(0), arg(1))) {
+        uint32_t end = *addr + 256u;
+        for (const auto& r : bbStored) {
+          if (r.start < end && *addr < r.end) {
+            emit("SMEM_BAR_VST_VLD", {});
+            bbStored.clear();
+            break;
+          }
+        }
+      }
+      if (auto it = autoIncPtr.find(&inst); it != autoIncPtr.end()) {
+        emit("VLDI", {vReg(&inst), 32 + it->second.ptrReg, it->second.stride32, static_cast<int64_t>(dist), 1});
+        return;
+      }
+      auto [base, imm32] = resolveMemAddr(arg(0), arg(1), 29, dist != 3 && dist != 4 && dist != 5);
+      emit("VLDI", {vReg(&inst), base, imm32, static_cast<int64_t>(dist), 0});
+      return;
+    }
+    if (fullName.starts_with("vstsx1.")) {
+      uint32_t dist = fusedNarrowStore.count(&inst) ? 6u : imm(3);
+      if (auto addr = tryStaticUBAddr(arg(1), arg(2))) {
+        uint32_t end = *addr + 256u;
+        for (const auto& r : bbStored) {
+          if (r.start < end && *addr < r.end) {
+            emit("SMEM_BAR_VST_VST", {});
+            bbStored.clear();
+            break;
+          }
+        }
+        bbStored.push_back({*addr, end});
+      }
+      int pg;
+      int v0;
+      if (llvm::isa<llvm::UndefValue>(arg(5))) {
+        v0 = vReg(arg(0));
+        emit("PSET", {0, 1, 2});
+        pg = 0;
+      } else {
+        pg = pReg(arg(5));
+        v0 = vReg(arg(0));
+      }
+      if (auto it = autoIncPtr.find(&inst); it != autoIncPtr.end()) {
+        emit("VSTI", {v0, 32 + it->second.ptrReg, it->second.stride32, pg, static_cast<int64_t>(dist), 1});
+        return;
+      }
+      auto [base, imm32] = resolveMemAddr(arg(1), arg(2), 29, dist != 3 && dist != 4 && dist != 5);
+      emit("VSTI", {v0, base, imm32, pg, static_cast<int64_t>(dist), 0});
+      return;
+    }
+    if (op == "vgather2.v300.v64f32" || op == "vgather2.v300.v64s32" ||
+        op == "vgather2.v300.v64u32" || op == "vgather2.v300.v128s16") {
+      bool half = op == "vgather2.v300.v128s16";
+      int pg = pReg(arg(2));
+      int idx = vReg(arg(1));
+      int base = memBase(arg(0), 29);
+      emit(half ? "VGATHER2_B16" : "VGATHER2_B32", {vDst(&inst), base, idx, pg});
+      return;
+    }
+    if (op == "vscatter.v64f32" || op == "vscatter.v64s32" ||
+        op == "vscatter.v64u32" || op == "vscatter.v128s16") {
+      bool half = op == "vscatter.v128s16";
+      int pg = pReg(arg(3));
+      int v0 = vSrc(arg(0), 0), v2 = vSrc(arg(2), 1);
+      int base = memBase(arg(1), 29);
+      emit(half ? "VSCATTER_B16" : "VSCATTER_B32", {v0, base, v2, pg});
+      return;
+    }
+
+    if (op == "vci.v64i32" || op == "vci.v64f32") {
+      int sn = sSrc(arg(0), 28);
+      emit(op == "vci.v64f32" ? "VCI_F32" : "VCI_I32", {vReg(&inst), sn, 0});
+      return;
+    }
+    if (op == "vbr.v64f32" || op == "vbr.v64i32" || op == "vbr.signed.v64i32" || op == "vbr.v256i8") {
+      if (op == "vbr.v64f32" && vecRA.vregOf.count(canon(arg(0)))) {
+        int vd = vReg(&inst), vs = vReg(arg(0));
+        if (vd != vs) emit("VMOV", {vd, vs});
+        return;
+      }
+      int sn = sSrc(arg(0), 28);
+      int w = op == "vbr.v256i8" ? 0 : 2;
+      emit("VBR", {vReg(&inst), sn, w});
+      return;
+    }
+    if (op == "vdups.z.v64f32" || op == "vdups.z.v64i32" || op == "vdups.z.v128i16" ||
+        op == "vdups.z.v128f16" || op == "vdups.z.v256i8") {
+      if (op == "vdups.z.v64f32" && vecRA.vregOf.count(canon(arg(0)))) {
+        int vd = vDst(&inst), vs = vReg(arg(0));
+        if (isAllTrueB32Pred(arg(1))) {
+          if (vd != vs) emit("VMOV", {vd, vs});
+        } else {
+          int pg = pReg(arg(1));
+          emit("VDUP_F32", {vd, vs, pg});
+        }
+        return;
+      }
+      int pg = pReg(arg(1));
+      int sn = sSrc(arg(0), 28);
+      const char* opc = op == "vdups.z.v256i8" ? "VDUPS_B8"
+                      : (op == "vdups.z.v128i16" || op == "vdups.z.v128f16") ? "VDUPS_B16" : "VDUPS";
+      emit(opc, {vDst(&inst), sn, pg});
+      return;
+    }
+    if (op == "vdup.z.v64f32" || op == "vdup.z.v64i32") {
+      int pg = pReg(arg(1));
+      emit("VDUP_F32", {vDst(&inst), vReg(arg(0)), pg});
+      return;
+    }
+    if (op == "vselr.v64f32" || op == "vselr.v64i32" || op == "vselr.v128i16" || op == "vselr.v256i8") {
+      int a0 = vSrc(arg(0), 0), a1 = vSrc(arg(1), 1);
+      const char* opc = op == "vselr.v256i8" ? "VSELR_B8"
+                      : op == "vselr.v128i16" ? "VSELR_B16" : "VSELR_B32";
+      emit(opc, {vDst(&inst), a0, a1});
+      return;
+    }
+    if (op == "vpack.x.v64i32" || op == "vpack.x.v128i16") {
+      if (fusedPackB16.count(&inst)) return;
+      emit(op == "vpack.x.v64i32" ? "VPACK_B32" : "VPACK_B16", {vDst(&inst), vReg(arg(0)), imm(1)});
+      return;
+    }
+    if (op == "vcvtff.f322bf16.x" || op == "vcvtff.f322f16.x" ||
+        op == "vcvtff.f322f8e4m3.x" || op == "vcvtff.f322f8e5m2.x") {
+      int pg = pReg(arg(1));
+      const char* opc = op == "vcvtff.f322bf16.x" ? "VCVT_F32_BF16"
+                      : op == "vcvtff.f322f16.x" ? "VCVT_F32_F16"
+                      : op == "vcvtff.f322f8e4m3.x" ? "VCVT_F32_E4M3"
+                      : "VCVT_F32_E5M2";
+      emit(opc, {vDst(&inst), vReg(arg(0)), pg, imm(2), imm(3), imm(4)});
+      return;
+    }
+    if (op == "vcvtff.bf162f32.x" || op == "vcvtff.f162f32.x" ||
+        op == "vcvtff.f8e4m32f32.x" || op == "vcvtff.f8e5m22f32.x") {
+      int pg = pReg(arg(1));
+      const char* opc = op == "vcvtff.bf162f32.x" ? "VCVT_BF16_F32"
+                      : op == "vcvtff.f162f32.x" ? "VCVT_F16_F32"
+                      : op == "vcvtff.f8e4m32f32.x" ? "VCVT_E4M3_F32"
+                      : "VCVT_E5M2_F32";
+      emit(opc, {vDst(&inst), vReg(arg(0)), pg, imm(2)});
+      return;
+    }
+    if (op == "chistv2.m") {
+      int dst = vDst(&inst);
+      int acc = vSrc(arg(0), 0);
+      int data = vSrc(arg(1), 1);
+      int pg = pReg(arg(2));
+      uint32_t bin = imm(3);
+      check(bin <= 1, "CFG VF: invalid histogram bin");
+      if (dst != acc) {
+        if (dst == data) {
+          emit("VMOV", {30, data});
+          data = 30;
+        }
+        emit("VMOV", {dst, acc});
+      }
+      emit("CHISTV2", {dst, data, pg, bin});
+      return;
+    }
+    if (op == "vmula.s.m.v64f32" || op == "vmadd.m.v64f32" ||
+        op == "vmula.s.m.v128f16" || op == "vmadd.m.v128f16") {
+      int dst = vDst(&inst);
+      int acc = vSrc(arg(0), 0);
+      int a1 = vSrc(arg(1), 1);
+      int a2 = vSrc(arg(2), 1);
+      if (isRematVec(canon(arg(1))) && isRematVec(canon(arg(2)))) {
+        a1 = vSrc(arg(1), 0);
+        a2 = vSrc(arg(2), 1);
+      } else if (isRematVec(canon(arg(0))) && isRematVec(canon(arg(2)))) {
+        a1 = vSrc(arg(1), 0);
+        a2 = vSrc(arg(2), 1);
+      }
+      int pg = pReg(arg(3));
+      if (dst != acc) {
+        if (dst == a1) {
+          int tmp = (a2 == 30) ? 31 : 30;
+          emit("VMOV", {tmp, a1});
+          a1 = tmp;
+        }
+        if (dst == a2) {
+          int tmp = (a1 == 30) ? 31 : 30;
+          emit("VMOV", {tmp, a2});
+          a2 = tmp;
+        }
+        emit("VMOV", {dst, acc});
+      }
+      const char* opc = op == "vmula.s.m.v64f32" ? "VMULA_F32"
+                      : op == "vmadd.m.v64f32" ? "VMADD_F32"
+                      : op == "vmula.s.m.v128f16" ? "VMULA_F16"
+                      : "VMADD_F16";
+      emit(opc, {dst, a1, a2, pg});
+      return;
+    }
+    if (op == "vcgmax.s.x.v64f32") { int pg = pReg(arg(1)); emit("VCGMAX_F32", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.s.x.v64f32.v64f32") { int pg = pReg(arg(1)); emit("VCADD", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.s.x.v64i32.v64i32") { int pg = pReg(arg(1)); emit("VCADD_I32", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.u.x.v64i32.v64i32") { int pg = pReg(arg(1)); emit("VCADD_U32", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.s.x.v64i32.v128i16") { int pg = pReg(arg(1)); emit("VCADD_I16", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.u.x.v64i32.v128i16") { int pg = pReg(arg(1)); emit("VCADD_U16", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.s.x.v64i32.v256i8") { int pg = pReg(arg(1)); emit("VCADD_I8", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcadd.u.x.v64i32.v256i8") { int pg = pReg(arg(1)); emit("VCADD_U8", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcmax.s.x.v64f32") { int pg = pReg(arg(1)); emit("VCMAX", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcmin.s.x.v64f32") { int pg = pReg(arg(1)); emit("VCMIN_F32", {vDst(&inst), vReg(arg(0)), pg}); return; }
+    if (op == "vcmin.s.x.v64i32") { int pg = pReg(arg(1)); emit("VCMIN_I32", {vDst(&inst), vReg(arg(0)), pg}); return; }
+
+    if (op == "vshrs.u.x.v64i32" || op == "vshls.u.x.v64i32" ||
+        op == "vshrs.s.x.v64i32" || op == "vshls.s.x.v64i32" ||
+        op == "vshrs.u.x.v256i8" || op == "vshls.u.x.v256i8" ||
+        op == "vshrs.s.x.v256i8" || op == "vshls.s.x.v256i8") {
+      const char* opc = op == "vshrs.u.x.v64i32" ? "VSHRI_U32"
+                      : op == "vshrs.s.x.v64i32" ? "VSHRI_I32"
+                      : (op == "vshls.u.x.v64i32" || op == "vshls.s.x.v64i32") ? "VSHLI_B32"
+                      : op == "vshrs.u.x.v256i8" ? "VSHRI_U8"
+                      : op == "vshrs.s.x.v256i8" ? "VSHRI_I8" : "VSHLI_B8";
+      int pg = pReg(arg(2));
+      emit(opc, {vDst(&inst), vReg(arg(0)), imm(1), pg});
+      return;
+    }
+
+    static const std::map<std::string, std::string> unaryMap = {
+      {"vabs.x.v64f32", "VABS"}, {"vabs.x.v64i32", "VABS_I32"},
+      {"vneg.x.v64f32", "VNEG_F32"}, {"vneg.x.v64i32", "VNEG_I32"},
+      {"vsqrt.x.v64f32", "VSQRT"}, {"vexp.x.v64f32", "VEXP"}, {"vln.x.v64f32", "VLN"},
+    };
+    if (auto it = unaryMap.find(op); it != unaryMap.end()) {
+      int pg = pReg(arg(1));
+      emit(it->second, {vDst(&inst), vReg(arg(0)), pg});
+      return;
+    }
+
+    static const std::map<std::string, std::string> scaledMap = {
+      {"vmuls.s.x.v64f32", "VMULS"}, {"vmuls.s.x.v64i32", "VMULS_I32"},
+      {"vadds.s.x.v64f32", "VADDS"}, {"vadds.u.x.v64i32", "VADDS_U32"},
+      {"vadds.s.x.v64i32", "VADDS_I32"}, {"vadds.s.x.v128i16", "VADDS_I16"},
+      {"vmaxs.s.x.v64f32", "VMAXS_F32"}, {"vmaxs.s.x.v64i32", "VMAXS_I32"},
+      {"vmins.s.x.v64f32", "VMINS_F32"}, {"vmins.s.x.v64i32", "VMINS_I32"},
+      {"vmins.u.x.v64i32", "VMINS_U32"},
+    };
+    if (auto it = scaledMap.find(op); it != scaledMap.end()) {
+      int pg = pReg(arg(2));
+      if (vecRA.vregOf.count(canon(arg(1)))) {
+        const char* vop = op == "vadds.s.x.v64f32" ? "VADD"
+                        : op == "vmuls.s.x.v64f32" ? "VMUL"
+                        : op == "vmaxs.s.x.v64f32" ? "VMAX"
+                        : op == "vmins.s.x.v64f32" ? "VMIN" : nullptr;
+        check(vop != nullptr, "CFG VF: unexpected vec-promoted scalar in " + op);
+        emit(vop, {vDst(&inst), vReg(arg(0)), vReg(arg(1)), pg, 7});
+        return;
+      }
+      int sn = sSrc(arg(1), 28);
+      emit(it->second, {vDst(&inst), vReg(arg(0)), sn, pg});
+      return;
+    }
+
+    if (op == "vsel.v64f32" || op == "vsel.v64i32" || op == "vsel.v128i16" || op == "vsel.v256i8") {
+      const char* opc = op == "vsel.v128i16" ? "VSEL_B16" : op == "vsel.v256i8" ? "VSEL_B8" : "VSEL";
+      int pg = pReg(arg(2));
+      int a0 = vSrc(arg(0), 0), a1 = vSrc(arg(1), 1);
+      emit(opc, {vDst(&inst), a0, a1, pg});
+      return;
+    }
+    static const std::map<std::string, std::string> logicMap = {
+      {"vand.x.v64i32", "VAND"}, {"vand.x.v128i16", "VAND_B16"}, {"vand.x.v256i8", "VAND_B8"},
+      {"vor.x.v64i32", "VOR_B32"}, {"vor.x.v128i16", "VOR_B16"}, {"vor.x.v256i8", "VOR_B8"},
+      {"vxor.x.v64i32", "VXOR_B32"}, {"vxor.x.v128i16", "VXOR_B16"}, {"vxor.x.v256i8", "VXOR_B8"},
+      {"vshr.u.x.v64i32", "VSHR_U32"}, {"vshr.s.x.v64i32", "VSHR_I32"},
+      {"vshl.u.x.v64i32", "VSHL_U32"}, {"vshl.s.x.v64i32", "VSHL_I32"},
+      {"vshr.u.x.v128i16", "VSHR_U16"}, {"vshr.s.x.v128i16", "VSHR_I16"},
+      {"vshl.u.x.v128i16", "VSHL_U16"}, {"vshl.s.x.v128i16", "VSHL_I16"},
+      {"vshr.u.x.v256i8", "VSHR_U8"}, {"vshr.s.x.v256i8", "VSHR_I8"},
+      {"vshl.u.x.v256i8", "VSHL_U8"}, {"vshl.s.x.v256i8", "VSHL_I8"},
+    };
+    if (auto it = logicMap.find(op); it != logicMap.end()) {
+      int pg = pReg(arg(2));
+      int a0 = vSrc(arg(0), 0), a1 = vSrc(arg(1), 1);
+      emit(it->second, {vDst(&inst), a0, a1, pg});
+      return;
+    }
+
+    static const std::map<std::string, std::string> scalarCmpMap = {
+      {"vcmps.eq.u.z.v128i16", "VCMPS_EQ_U16"}, {"vcmps.ne.u.z.v128i16", "VCMPS_NE_U16"},
+      {"vcmps.lt.u.z.v128i16", "VCMPS_LT_U16"}, {"vcmps.le.u.z.v128i16", "VCMPS_LE_U16"},
+      {"vcmps.gt.u.z.v128i16", "VCMPS_GT_U16"}, {"vcmps.ge.u.z.v128i16", "VCMPS_GE_U16"},
+      {"vcmps.eq.s.z.v128i16", "VCMPS_EQ_I16"}, {"vcmps.ne.s.z.v128i16", "VCMPS_NE_I16"},
+      {"vcmps.lt.s.z.v128i16", "VCMPS_LT_I16"}, {"vcmps.le.s.z.v128i16", "VCMPS_LE_I16"},
+      {"vcmps.gt.s.z.v128i16", "VCMPS_GT_I16"}, {"vcmps.ge.s.z.v128i16", "VCMPS_GE_I16"},
+      {"vcmps.eq.s.z.v64i32", "VCMPS_EQ_I32"}, {"vcmps.ne.s.z.v64i32", "VCMPS_NE_I32"},
+      {"vcmps.lt.s.z.v64i32", "VCMPS_LT_I32"}, {"vcmps.le.s.z.v64i32", "VCMPS_LE_I32"},
+      {"vcmps.gt.s.z.v64i32", "VCMPS_GT_I32"}, {"vcmps.ge.s.z.v64i32", "VCMPS_GE_I32"},
+      {"vcmps.eq.s.z.v64f32", "VCMPS_EQ"}, {"vcmps.ne.s.z.v64f32", "VCMPS_NE"},
+      {"vcmps.lt.s.z.v64f32", "VCMPS_LT"}, {"vcmps.le.s.z.v64f32", "VCMPS_LE"},
+      {"vcmps.gt.s.z.v64f32", "VCMPS_GT"}, {"vcmps.ge.s.z.v64f32", "VCMPS_GE"},
+    };
+    if (auto it = scalarCmpMap.find(op); it != scalarCmpMap.end()) {
+      int pg = pReg(arg(2));
+      if (vecRA.vregOf.count(canon(arg(1)))) {
+        const char* vop = op == "vcmps.eq.s.z.v64f32" ? "VCMP_EQ"
+                        : op == "vcmps.ne.s.z.v64f32" ? "VCMP_NE"
+                        : op == "vcmps.lt.s.z.v64f32" ? "VCMP_LT"
+                        : op == "vcmps.le.s.z.v64f32" ? "VCMP_LE"
+                        : op == "vcmps.gt.s.z.v64f32" ? "VCMP_GT"
+                        : op == "vcmps.ge.s.z.v64f32" ? "VCMP_GE" : nullptr;
+        check(vop != nullptr, "CFG VF: unexpected vec-promoted scalar in " + op);
+        emit(vop, {pDst(&inst), vReg(arg(0)), vReg(arg(1)), pg});
+        return;
+      }
+      int sn = sSrc(arg(1), 28);
+      emit(it->second, {pDst(&inst), vReg(arg(0)), sn, pg});
+      return;
+    }
+
+    if (auto it = cfgCmpMap().find(op); it != cfgCmpMap().end()) {
+      int pg = pReg(arg(2));
+      int a0 = vSrc(arg(0), 0), a1 = vSrc(arg(1), 1);
+      emit(it->second, {pDst(&inst), a0, a1, pg});
+      return;
+    }
+
+    static const std::map<std::string, std::pair<std::string, int>> binMap = {
+      {"vadd.s.x.v64f32", {"VADD", 7}}, {"vsub.s.x.v64f32", {"VSUB", 7}},
+      {"vmul.s.x.v64f32", {"VMUL", 7}}, {"vdiv.s.x.v64f32", {"VDIV", 7}},
+      {"vmax.s.x.v64f32", {"VMAX", 7}}, {"vmin.s.x.v64f32", {"VMIN", 7}},
+      {"vadd.u.x.v64i32", {"VADD", 4}}, {"vsub.u.x.v64i32", {"VSUB", 4}},
+      {"vadd.s.x.v64i32", {"VADD", 5}}, {"vsub.s.x.v64i32", {"VSUB", 5}},
+      {"vmul.s.x.v64i32", {"VMUL", 5}}, {"vmax.s.x.v64i32", {"VMAX", 5}},
+      {"vmin.s.x.v64i32", {"VMIN", 5}},
+      {"vadd.u.x.v128i16", {"VADD", 2}}, {"vsub.u.x.v128i16", {"VSUB", 2}},
+      {"vadd.s.x.v128i16", {"VADD", 3}}, {"vsub.s.x.v128i16", {"VSUB", 3}},
+      {"vmul.s.x.v128i16", {"VMUL", 3}}, {"vmax.s.x.v128i16", {"VMAX", 3}},
+      {"vmin.s.x.v128i16", {"VMIN", 3}},
+    };
+    if (auto it = binMap.find(op); it != binMap.end()) {
+      int pg = pReg(arg(2));
+      int a0 = vSrc(arg(0), 0), a1 = vSrc(arg(1), 1);
+      emit(it->second.first, {vDst(&inst), a0, a1, pg, it->second.second});
+      return;
+    }
+
+    check(false, "CFG VF: unsupported vector intrinsic " + op);
+  }
+
+  struct LoopInfo {
+    const llvm::BasicBlock* exitBB = nullptr;
+    const llvm::PHINode* iv = nullptr;
+    const llvm::BinaryOperator* ivNext = nullptr;
+    const llvm::ICmpInst* cmp = nullptr;
+    Value tripCount = nullptr;
+  };
+
+  std::optional<LoopInfo> matchSimpleLoop(const llvm::BasicBlock* bb) const {
+    auto* br = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+    if (!br || !br->isConditional()) return std::nullopt;
+    const llvm::BasicBlock* s0 = br->getSuccessor(0);
+    const llvm::BasicBlock* s1 = br->getSuccessor(1);
+    if ((s0 == bb) == (s1 == bb)) return std::nullopt;
+    bool backOnTrue = (s0 == bb);
+    const llvm::BasicBlock* exitBB = backOnTrue ? s1 : s0;
+
+    const llvm::BasicBlock* pre = nullptr;
+    unsigned preds = 0;
+    for (const auto* p : llvm::predecessors(bb)) {
+      ++preds;
+      if (p != bb) pre = p;
+    }
+    if (preds != 2 || !pre) return std::nullopt;
+
+    auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+    if (!cmp || cmp->getParent() != bb) return std::nullopt;
+    auto pred = cmp->getPredicate();
+    bool eqExit = (!backOnTrue && (pred == llvm::CmpInst::ICMP_EQ ||
+                                   pred == llvm::CmpInst::ICMP_UGE ||
+                                   pred == llvm::CmpInst::ICMP_SGE)) ||
+                  (backOnTrue && (pred == llvm::CmpInst::ICMP_NE ||
+                                  pred == llvm::CmpInst::ICMP_ULT ||
+                                  pred == llvm::CmpInst::ICMP_SLT));
+    if (!eqExit) return std::nullopt;
+
+    auto matchIV = [&](Value lhs, Value rhs) -> std::optional<LoopInfo> {
+      auto* inc = llvm::dyn_cast<llvm::BinaryOperator>(lhs);
+      if (!inc || inc->getParent() != bb || inc->getOpcode() != llvm::Instruction::Add)
+        return std::nullopt;
+      auto* one = llvm::dyn_cast<llvm::ConstantInt>(inc->getOperand(1));
+      if (!one || !one->isOne()) return std::nullopt;
+      auto* phi = llvm::dyn_cast<llvm::PHINode>(inc->getOperand(0));
+      if (!phi || phi->getParent() != bb) return std::nullopt;
+      int preIdx = phi->getBasicBlockIndex(pre);
+      int backIdx = phi->getBasicBlockIndex(bb);
+      if (preIdx < 0 || backIdx < 0) return std::nullopt;
+      auto* zero = llvm::dyn_cast<llvm::ConstantInt>(phi->getIncomingValue(preIdx));
+      if (!zero || !zero->isZero() || phi->getIncomingValue(backIdx) != inc)
+        return std::nullopt;
+      if (auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs); ri && ri->getParent() == bb)
+        return std::nullopt;
+      if (auto c = tryConstU32(rhs); c && *c == 0) return std::nullopt;
+      return LoopInfo{exitBB, phi, inc, cmp, rhs};
+    };
+
+    if (auto li = matchIV(cmp->getOperand(0), cmp->getOperand(1))) return li;
+    if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE) {
+      if (auto li = matchIV(cmp->getOperand(1), cmp->getOperand(0))) return li;
+    }
+    return std::nullopt;
+  }
+
+  struct OuterLoopInfo {
+    const llvm::BasicBlock* innerBB;
+    const llvm::BasicBlock* midBB; // optional empty trampoline between innerBB and latch
+    const llvm::BasicBlock* latch;
+    const llvm::BasicBlock* exitBB;
+    const llvm::PHINode* iv;
+    const llvm::BinaryOperator* ivNext;
+    const llvm::ICmpInst* cmp;
+    Value tripCount;
+    LoopInfo innerLoop;
+    size_t skipBlocks;
+  };
+
+  std::optional<OuterLoopInfo> matchOuterLoop(const llvm::BasicBlock* header,
+                                              size_t bi) const {
+    if (!options.nestedLoops || bi + 2 >= rpo.size()) return std::nullopt;
+    const auto* innerBB = rpo[bi + 1];
+    auto* hBr = llvm::dyn_cast<llvm::BranchInst>(header->getTerminator());
+    if (!hBr || hBr->isConditional() || hBr->getSuccessor(0) != innerBB)
+      return std::nullopt;
+    auto innerLoop = matchSimpleLoop(innerBB);
+    if (!innerLoop) return std::nullopt;
+    for (const auto* p : llvm::predecessors(innerBB))
+      if (p != innerBB && p != header) return std::nullopt;
+
+    const llvm::BasicBlock* midBB = nullptr;
+    const llvm::BasicBlock* latch = innerLoop->exitBB;
+    size_t skipBlocks = 2;
+    if (latch != rpo[bi + 2]) return std::nullopt;
+    // Allow an empty unconditional trampoline block between innerBB and latch.
+    if (&latch->front() == latch->getTerminator()) {
+      auto* mBr = llvm::dyn_cast<llvm::BranchInst>(latch->getTerminator());
+      if (mBr && !mBr->isConditional() && bi + 3 < rpo.size() &&
+          mBr->getSuccessor(0) == rpo[bi + 3]) {
+        unsigned midPreds = 0;
+        for (const auto* p : llvm::predecessors(latch)) {
+          if (p != innerBB) { midPreds = 99; break; }
+          ++midPreds;
+        }
+        if (midPreds == 1) {
+          midBB = latch;
+          latch = rpo[bi + 3];
+          skipBlocks = 3;
+        }
+      }
+    }
+
+    const llvm::BasicBlock* pre = nullptr;
+    unsigned nPred = 0;
+    bool hasLatchPred = false;
+    for (const auto* p : llvm::predecessors(header)) {
+      ++nPred;
+      if (p == latch) hasLatchPred = true;
+      else pre = p;
+    }
+    if (!hasLatchPred || nPred != 2 || !pre) return std::nullopt;
+    const llvm::BasicBlock* expectedLatchPred = midBB ? midBB : innerBB;
+    unsigned latchPreds = 0;
+    for (const auto* p : llvm::predecessors(latch)) {
+      if (p != expectedLatchPred) return std::nullopt;
+      ++latchPreds;
+    }
+    if (latchPreds != 1) return std::nullopt;
+
+    auto* lBr = llvm::dyn_cast<llvm::BranchInst>(latch->getTerminator());
+    if (!lBr || !lBr->isConditional()) return std::nullopt;
+    const llvm::BasicBlock* tBB = lBr->getSuccessor(0);
+    const llvm::BasicBlock* fBB = lBr->getSuccessor(1);
+    const llvm::BasicBlock* exitBB = nullptr;
+    bool backOnTrue = false;
+    if (tBB == header && fBB != header) { exitBB = fBB; backOnTrue = true; }
+    else if (fBB == header && tBB != header) { exitBB = tBB; backOnTrue = false; }
+    else return std::nullopt;
+
+    auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(lBr->getCondition());
+    if (!cmp || cmp->getParent() != latch || !cmp->hasOneUse()) return std::nullopt;
+    auto pred = cmp->getPredicate();
+    bool eqExit = (!backOnTrue && pred == llvm::CmpInst::ICMP_EQ) ||
+                  (backOnTrue && (pred == llvm::CmpInst::ICMP_NE ||
+                                  pred == llvm::CmpInst::ICMP_ULT ||
+                                  pred == llvm::CmpInst::ICMP_SLT));
+    if (!eqExit) return std::nullopt;
+
+    auto inLoop = [&](const llvm::BasicBlock* b) {
+      return b == header || b == innerBB || b == midBB || b == latch;
+    };
+    auto matchIV = [&](Value lhs, Value rhs) -> std::optional<OuterLoopInfo> {
+      auto* inc = llvm::dyn_cast<llvm::BinaryOperator>(lhs);
+      if (!inc || inc->getParent() != latch || inc->getOpcode() != llvm::Instruction::Add)
+        return std::nullopt;
+      auto* one = llvm::dyn_cast<llvm::ConstantInt>(inc->getOperand(1));
+      if (!one || !one->isOne()) return std::nullopt;
+      auto* phi = llvm::dyn_cast<llvm::PHINode>(inc->getOperand(0));
+      if (!phi || phi->getParent() != header) return std::nullopt;
+      int preIdx = phi->getBasicBlockIndex(pre);
+      int backIdx = phi->getBasicBlockIndex(latch);
+      if (preIdx < 0 || backIdx < 0) return std::nullopt;
+      auto* zero = llvm::dyn_cast<llvm::ConstantInt>(phi->getIncomingValue(preIdx));
+      if (!zero || !zero->isZero() || phi->getIncomingValue(backIdx) != inc)
+        return std::nullopt;
+      if (auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs); ri && inLoop(ri->getParent()))
+        return std::nullopt;
+      if (auto c = tryConstU32(rhs); c && *c == 0) return std::nullopt;
+      return OuterLoopInfo{innerBB, midBB, latch, exitBB, phi, inc, cmp, rhs, *innerLoop, skipBlocks};
+    };
+    if (auto oi = matchIV(cmp->getOperand(0), cmp->getOperand(1))) return oi;
+    if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE) {
+      if (auto oi = matchIV(cmp->getOperand(1), cmp->getOperand(0))) return oi;
+    }
+    return std::nullopt;
+  }
+
+  // Match linear index expression `iv * (1 << shift)` (through zext/sext/shl)
+  // rooted at loop->iv. Returns stride in elements if matched, else std::nullopt.
+  struct AffineIV {
+    uint64_t strideElems = 1;
+    uint64_t constElems = 0;
+    Value invElems = nullptr;
+    uint64_t invScale = 1;
+  };
+  static std::optional<AffineIV> matchAffineIV(
+      Value v, const llvm::PHINode* iv, const llvm::BasicBlock* bb,
+      const std::unordered_set<const llvm::PHINode*>* extraIVs = nullptr) {
+    AffineIV res;
+    uint64_t mul = 1;
+    auto isMatchedIV = [&](Value x) {
+      if (x == iv) return true;
+      if (extraIVs) {
+        if (auto* p = llvm::dyn_cast<llvm::PHINode>(x)) return extraIVs->count(p) != 0;
+      }
+      return false;
+    };
+    while (!isMatchedIV(v)) {
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+        if (ze->getParent() != bb) return std::nullopt;
+        v = ze->getOperand(0);
+      } else if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v)) {
+        if (se->getParent() != bb) return std::nullopt;
+        v = se->getOperand(0);
+      } else if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        if (bin->getParent() != bb) return std::nullopt;
+        if (bin->getOpcode() == llvm::Instruction::Shl) {
+          auto* c = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+          if (!c || c->getZExtValue() > 20) return std::nullopt;
+          mul <<= c->getZExtValue();
+          v = bin->getOperand(0);
+        } else if (bin->getOpcode() == llvm::Instruction::Mul) {
+          auto* c = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+          if (!c || c->getZExtValue() == 0 || c->getZExtValue() > 65536) return std::nullopt;
+          mul *= c->getZExtValue();
+          v = bin->getOperand(0);
+        } else if (bin->getOpcode() == llvm::Instruction::Add) {
+          Value op0 = bin->getOperand(0), op1 = bin->getOperand(1);
+          auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0);
+          auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1);
+          if (c1 && c1->getSExtValue() >= 0 && c1->getZExtValue() <= 65536) {
+            res.constElems += c1->getZExtValue() * mul;
+            v = op0;
+          } else if (c0 && c0->getSExtValue() >= 0 && c0->getZExtValue() <= 65536) {
+            res.constElems += c0->getZExtValue() * mul;
+            v = op1;
+          } else if (!res.invElems) {
+            auto isLoopInv = [&](Value x) {
+              auto* xi = llvm::dyn_cast<llvm::Instruction>(x);
+              return !xi || xi->getParent() != bb;
+            };
+            if (isLoopInv(op0) && !isLoopInv(op1)) {
+              res.invElems = op0;
+              res.invScale = mul;
+              v = op1;
+            } else if (isLoopInv(op1) && !isLoopInv(op0)) {
+              res.invElems = op1;
+              res.invScale = mul;
+              v = op0;
+            } else {
+              return std::nullopt;
+            }
+          } else {
+            return std::nullopt;
+          }
+        } else {
+          return std::nullopt;
+        }
+      } else {
+        return std::nullopt;
+      }
+    }
+    res.strideElems = mul;
+    return res;
+  }
+
+  static std::optional<uint64_t> matchLinearIVStride(
+      Value v, const llvm::PHINode* iv, const llvm::BasicBlock* bb,
+      const std::unordered_set<const llvm::PHINode*>* extraIVs = nullptr) {
+    uint64_t mul = 1;
+    auto isMatchedIV = [&](Value x) {
+      if (x == iv) return true;
+      if (extraIVs) {
+        if (auto* p = llvm::dyn_cast<llvm::PHINode>(x)) return extraIVs->count(p) != 0;
+      }
+      return false;
+    };
+    while (!isMatchedIV(v)) {
+      if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(v)) {
+        if (ze->getParent() != bb) return std::nullopt;
+        v = ze->getOperand(0);
+      } else if (auto* se = llvm::dyn_cast<llvm::SExtInst>(v)) {
+        if (se->getParent() != bb) return std::nullopt;
+        v = se->getOperand(0);
+      } else if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        if (bin->getParent() != bb) return std::nullopt;
+        if (bin->getOpcode() == llvm::Instruction::Shl) {
+          auto* c = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+          if (!c || c->getZExtValue() > 20) return std::nullopt;
+          mul <<= c->getZExtValue();
+          v = bin->getOperand(0);
+        } else if (bin->getOpcode() == llvm::Instruction::Mul) {
+          auto* c = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+          if (!c || c->getZExtValue() == 0 || c->getZExtValue() > 65536) return std::nullopt;
+          mul *= c->getZExtValue();
+          v = bin->getOperand(0);
+        } else {
+          return std::nullopt;
+        }
+      } else {
+        return std::nullopt;
+      }
+    }
+    return mul;
+  }
+
+  void collectLoopHoistConsts(const llvm::BasicBlock* bb, const LoopInfo& loop,
+                              const std::unordered_set<const llvm::Instruction*>& skipInsts,
+                              bool ivUsedElsewhere, bool ivNextUsedElsewhere,
+                              std::unordered_map<uint32_t, unsigned>& constUses) {
+    auto addConst = [&](Value v) {
+      if (auto c = tryConstU32(v)) constUses[*c]++;
+    };
+    for (const auto& inst : *bb) {
+      if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+      if (&inst == loop.cmp || skipInsts.count(&inst)) continue;
+      if (&inst == loop.ivNext && !ivUsedElsewhere && !ivNextUsedElsewhere) continue;
+      if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        auto* callee = call->getCalledFunction();
+        if (!callee) continue;
+        auto iid = callee->getIntrinsicID();
+        if (iid == llvm::Intrinsic::umin || iid == llvm::Intrinsic::umax ||
+            iid == llvm::Intrinsic::smin || iid == llvm::Intrinsic::smax ||
+            iid == llvm::Intrinsic::usub_sat) {
+          addConst(call->getArgOperand(0));
+          addConst(call->getArgOperand(1));
+          continue;
+        }
+        auto fullName = callee->getName();
+        if (!fullName.consume_front("llvm.hivm.")) continue;
+        if (isRematVec(call) || isRematPred(call)) continue;
+        const std::string op = fullName.str();
+        if (op == "vmuls.s.x.v64f32" || op == "vmuls.s.x.v64i32" ||
+            op == "vadds.s.x.v64f32" || op == "vadds.u.x.v64i32" ||
+            op == "vadds.s.x.v64i32" || op == "vadds.s.x.v128i16" ||
+            op == "vmaxs.s.x.v64f32" || op == "vmaxs.s.x.v64i32" ||
+            op == "vmins.s.x.v64f32" || op == "vmins.s.x.v64i32" ||
+            op == "vmins.u.x.v64i32") {
+          addConst(call->getArgOperand(1));
+        } else if (op == "vci.v64i32" || op == "vci.v64f32" ||
+                   op == "vbr.v64f32" || op == "vbr.v64i32" ||
+                   op == "vbr.signed.v64i32" || op == "vbr.v256i8" ||
+                   op == "vdups.z.v64f32" || op == "vdups.z.v64i32" ||
+                   op == "vdups.z.v128i16" || op == "vdups.z.v128f16" ||
+                   op == "vdups.z.v256i8") {
+          addConst(call->getArgOperand(0));
+        } else if (op == "pge.b32" || op == "pge.b16" || op == "pge.b8") {
+          auto a0 = tryConstU32(call->getArgOperand(0)), a1 = tryConstU32(call->getArgOperand(1));
+          if (!(a0 && a1 && *a0 == 0 && *a1 == 0)) {
+            addConst(call->getArgOperand(0));
+            addConst(call->getArgOperand(1));
+          }
+        } else if (fullName.starts_with("vldsx1.")) {
+          if (!autoIncPtr.count(call)) {
+            addConst(call->getArgOperand(0));
+            if (auto offC = tryConstU32(call->getArgOperand(1));
+                offC && !((*offC % 32 == 0) && (*offC / 32 < 256)))
+              constUses[*offC]++;
+          }
+        } else if (fullName.starts_with("vstsx1.")) {
+          if (!autoIncPtr.count(call)) {
+            addConst(call->getArgOperand(1));
+            if (auto offC = tryConstU32(call->getArgOperand(2));
+                offC && !((*offC % 32 == 0) && (*offC / 32 < 256)))
+              constUses[*offC]++;
+          }
+        }
+      } else if (classifyDef(inst) == Bank::Scalar) {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+          auto baseConst = tryConstU32(gep->getPointerOperand());
+          int64_t constOff = baseConst ? static_cast<int64_t>(*baseConst) : 0;
+          llvm::Type* curTy = gep->getSourceElementType();
+          for (unsigned i = 0; i < gep->getNumIndices(); ++i) {
+            Value idxV = gep->getOperand(1 + i);
+            uint64_t elemSize = (i == 0) ? dl.getTypeAllocSize(curTy) : 0;
+            if (i > 0) {
+              if (auto* st = llvm::dyn_cast<llvm::StructType>(curTy)) {
+                unsigned field = static_cast<unsigned>(llvm::cast<llvm::ConstantInt>(idxV)->getZExtValue());
+                constOff += static_cast<int64_t>(dl.getStructLayout(st)->getElementOffset(field));
+                curTy = st->getElementType(field);
+                continue;
+              }
+              curTy = llvm::GetElementPtrInst::getTypeAtIndex(curTy, const_cast<llvm::Value*>(idxV));
+              elemSize = dl.getTypeAllocSize(curTy);
+            }
+            if (auto c = tryConstU32(idxV)) {
+              constOff += static_cast<int64_t>(static_cast<int32_t>(*c)) * static_cast<int64_t>(elemSize);
+            } else if (elemSize >= 256 && (elemSize & (elemSize - 1)) != 0) {
+              constUses[static_cast<uint32_t>(elemSize)]++;
+            }
+          }
+          if (constOff != 0 && !(constOff > 0 && constOff < 256) && !(constOff < 0 && -constOff < 256))
+            constUses[static_cast<uint32_t>(constOff)]++;
+        } else if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+          auto opc = bin->getOpcode();
+          auto c0 = tryConstU32(bin->getOperand(0));
+          auto c1 = tryConstU32(bin->getOperand(1));
+          auto isFoldedMul = [](uint32_t k) { return k < 256 || (k != 0 && (k & (k - 1)) == 0); };
+          if (c0) {
+            bool folded0 = (opc == llvm::Instruction::Add && *c0 < 256) ||
+                           (opc == llvm::Instruction::Mul && isFoldedMul(*c0));
+            if (!folded0) constUses[*c0]++;
+          }
+          if (c1) {
+            bool folded1 = ((opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub) && *c1 < 256) ||
+                           (opc == llvm::Instruction::Mul && isFoldedMul(*c1)) ||
+                           ((opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr ||
+                             opc == llvm::Instruction::AShr) && *c1 < 32);
+            if (!folded1) constUses[*c1]++;
+          }
+        } else if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+          addConst(cmp->getOperand(0));
+          addConst(cmp->getOperand(1));
+        }
+      }
+    }
+  }
+
+  // Emit a single-block hardware VLOOPV2 loop, promoting linear IV-indexed
+  // vldsx1/vstsx1 accesses to post-increment VLDI/VSTI when free scalar regs
+  // are available. Returns true if emitted as VLOOPV2.
+  // Check if VLOOPV2's unconditional backedge PHI copies (latch -> header) on
+  // the final iteration would clobber any physical register that is live-in to
+  // exitBB (including exitBB's PHI incoming values from latch).
+  bool hasVloopExitClobber(
+      const llvm::BasicBlock* header, const llvm::BasicBlock* latch,
+      const llvm::BasicBlock* exitBB, const llvm::PHINode* skipPhi = nullptr,
+      const std::unordered_set<const llvm::PHINode*>* deadSet = nullptr) const {
+    auto eit = bbIndex.find(exitBB);
+    if (eit == bbIndex.end()) return false;
+    size_t ei = eit->second;
+    auto checkBank = [&](Bank bank, const BankRA& ra) -> bool {
+      if (ra.valOf.empty() || ei >= ra.liveIn.size()) return false;
+      uint64_t writtenMask = 0;
+      for (const auto& phi : header->phis()) {
+        if (&phi == skipPhi || (deadSet && deadSet->count(&phi))) continue;
+        if (classifyDef(phi) != bank) continue;
+        int idx = phi.getBasicBlockIndex(latch);
+        if (idx < 0) continue;
+        auto dit = ra.vregOf.find(&phi);
+        if (dit == ra.vregOf.end()) continue;
+        int dstColor = ra.color[dit->second];
+        Value inc = canon(phi.getIncomingValue(idx));
+        auto sit = ra.vregOf.find(inc);
+        if (sit != ra.vregOf.end() && ra.color[sit->second] == dstColor) continue;
+        writtenMask |= (1ULL << dstColor);
+      }
+      if (!writtenMask) return false;
+      const auto& lin = ra.liveIn[ei];
+      const auto& pdef = ra.phiDef[ei];
+      for (size_t w = 0; w < lin.size(); ++w) {
+        uint64_t bits = lin[w] & ~pdef[w];
+        while (bits) {
+          int v = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+          bits &= bits - 1;
+          if ((writtenMask >> ra.color[v]) & 1ULL) return true;
+        }
+      }
+      for (const auto& sphi : exitBB->phis()) {
+        if (classifyDef(sphi) != bank) continue;
+        int idx = sphi.getBasicBlockIndex(latch);
+        if (idx < 0) continue;
+        Value inc = canon(sphi.getIncomingValue(idx));
+        auto it = ra.vregOf.find(inc);
+        if (it != ra.vregOf.end() && ((writtenMask >> ra.color[it->second]) & 1ULL)) return true;
+      }
+      return false;
+    };
+    return checkBank(Bank::Vec, vecRA) || checkBank(Bank::Pred, predRA) ||
+           checkBank(Bank::Scalar, scalarRA);
+  }
+
+  bool emitSimpleLoop(const llvm::BasicBlock* bb, const LoopInfo& loop,
+                      bool alreadyHoistedConsts,
+                      const std::vector<int>& availFreeRegs) {
+    autoIncPtr.clear();
+    promotedBasePtr.clear();
+    std::unordered_set<const llvm::Instruction*> skipInsts;
+    struct PromotedMem {
+      const llvm::CallInst* call;
+      Value base;
+      uint32_t initOff;
+      Value invElems;
+      uint64_t invByteScale;
+      int64_t stride32;
+      int ptrReg;
+    };
+    std::vector<PromotedMem> promoted;
+    struct PromotedBase {
+      const llvm::GetElementPtrInst* gep;
+      Value base;
+      uint32_t initOff;
+      Value invElems;
+      uint64_t invByteScale;
+      uint64_t byteStride;
+      int ptrReg;
+    };
+    std::vector<PromotedBase> basePromoted;
+    size_t regCursor = availFreeRegs.size();
+
+    // Identify shadow induction variable PHIs in `bb` that count 0, 1, 2, ...
+    // in lockstep with `loop.iv` (e.g. a widened i64 GEP counter alongside an
+    // i16/i32 loop exit counter).
+    std::unordered_set<const llvm::PHINode*> shadowIVs;
+    std::unordered_map<const llvm::PHINode*, const llvm::Instruction*> shadowNextOf;
+    if (options.optVfCfg) {
+      for (const auto& phi : bb->phis()) {
+        if (&phi == loop.iv || !phi.getType()->isIntegerTy() || phi.getNumIncomingValues() != 2)
+          continue;
+        int selfIdx = phi.getBasicBlockIndex(bb);
+        if (selfIdx < 0) continue;
+        Value initV = phi.getIncomingValue(1 - selfIdx);
+        Value stepV = phi.getIncomingValue(selfIdx);
+        auto* initC = llvm::dyn_cast<llvm::ConstantInt>(initV);
+        if (!initC || !initC->isZero()) continue;
+        bool ok = false;
+        const llvm::Instruction* stepInst = llvm::dyn_cast<llvm::Instruction>(stepV);
+        if (!stepInst || stepInst->getParent() != bb) continue;
+        if ((llvm::isa<llvm::ZExtInst>(stepInst) || llvm::isa<llvm::SExtInst>(stepInst)) &&
+            stepInst->getOperand(0) == loop.ivNext) {
+          ok = true;
+        } else if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(stepInst);
+                   add && add->getOpcode() == llvm::Instruction::Add) {
+          Value a0 = add->getOperand(0), a1 = add->getOperand(1);
+          if (a0 == &phi) {
+            if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(a1); c1 && c1->isOne()) ok = true;
+          } else if (a1 == &phi) {
+            if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(a0); c0 && c0->isOne()) ok = true;
+          }
+        }
+        if (ok) {
+          shadowIVs.insert(&phi);
+          shadowNextOf[&phi] = stepInst;
+        }
+      }
+    }
+
+    // When foldMemOffsets is enabled, promote multi-use linear/affine-IV base GEPs
+    // (and single-use non-32B-scaled broadcast GEPs) whose users are all in-block
+    // vldsx1/vstsx1 or foldable constant-offset GEPs.
+    if (options.foldMemOffsets) {
+      for (const auto& inst : *bb) {
+        if (regCursor == 0) break;
+        auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst);
+        if (!gep || gep->getNumIndices() != 1 || gep->use_empty()) continue;
+        if (isFoldableMemGEP(gep)) continue;
+        Value baseV = gep->getPointerOperand();
+        if (auto* bi = llvm::dyn_cast<llvm::Instruction>(baseV); bi && bi->getParent() == bb)
+          continue;
+        auto aff = matchAffineIV(gep->getOperand(1), loop.iv, bb,
+                                 options.optVfCfg ? &shadowIVs : nullptr);
+        if (!aff) continue;
+        uint64_t elemBytes = dl.getTypeAllocSize(gep->getSourceElementType());
+        uint64_t byteStride = aff->strideElems * elemBytes;
+        if (byteStride == 0) continue;
+        // If single-use and eligible for hardware post-increment VLDI/VSTI, let
+        // the autoIncPtr loop below handle it (0 extra SADD instructions!).
+        bool singleAutoIncCandidate = false;
+        if (gep->hasOneUse()) {
+          if (auto* c = llvm::dyn_cast<llvm::CallInst>(*gep->user_begin());
+              c && c->getParent() == bb && c->getCalledFunction()) {
+            auto fnName = c->getCalledFunction()->getName();
+            if (fnName.consume_front("llvm.hivm.")) {
+              bool isL = fnName.starts_with("vldsx1.");
+              bool isS = fnName.starts_with("vstsx1.");
+              if (isL || isS) {
+                auto distC = tryConstU32(c->getArgOperand(isL ? 2 : 3));
+                auto offC = tryConstU32(c->getArgOperand(isL ? 1 : 2));
+                if (distC && *distC != 3 && *distC != 4 && *distC != 5 && offC &&
+                    (byteStride % 32) == 0 && (byteStride / 32) <= 127)
+                  singleAutoIncCandidate = true;
+              }
+            }
+          }
+        }
+        if (singleAutoIncCandidate) continue;
+        // When optVfCfg is enabled and all users of this GEP are directly or
+        // via invariant-offset chained GEPs feeding auto-inc-eligible vldsx1/vstsx1
+        // calls AND we have enough free scalar regs to give each leaf its own
+        // hardware post-increment pointer, defer to autoIncPtr (0 SADD in loop!).
+        if (options.optVfCfg && (byteStride % 32) == 0 && (byteStride / 32) <= 127) {
+          size_t leafAutoInc = 0;
+          bool allAutoInc = true;
+          for (const auto* u : gep->users()) {
+            auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+            if (!ui || ui->getParent() != bb) { allAutoInc = false; break; }
+            const llvm::CallInst* c = llvm::dyn_cast<llvm::CallInst>(ui);
+            if (!c) {
+              auto* cg = llvm::dyn_cast<llvm::GetElementPtrInst>(ui);
+              if (cg && cg->getNumIndices() == 1 && cg->hasOneUse()) {
+                auto* idxI = llvm::dyn_cast<llvm::Instruction>(cg->getOperand(1));
+                if (!idxI || idxI->getParent() != bb)
+                  c = llvm::dyn_cast<llvm::CallInst>(*cg->user_begin());
+              }
+            }
+            if (!c || c->getParent() != bb || !c->getCalledFunction()) {
+              allAutoInc = false; break;
+            }
+            auto fnName = c->getCalledFunction()->getName();
+            if (!fnName.consume_front("llvm.hivm.")) { allAutoInc = false; break; }
+            bool isL = fnName.starts_with("vldsx1.");
+            bool isS = fnName.starts_with("vstsx1.");
+            if (!isL && !isS) { allAutoInc = false; break; }
+            auto distC = tryConstU32(c->getArgOperand(isL ? 2 : 3));
+            auto offC = tryConstU32(c->getArgOperand(isL ? 1 : 2));
+            if (!distC || *distC == 3 || *distC == 4 || *distC == 5 || !offC) {
+              allAutoInc = false; break;
+            }
+            ++leafAutoInc;
+          }
+          if (allAutoInc && leafAutoInc > 0 && leafAutoInc <= 12 && regCursor >= leafAutoInc + 2)
+            continue;
+        }
+        std::function<bool(const llvm::Value*)> checkUsers = [&](const llvm::Value* v) -> bool {
+          for (const auto* u : v->users()) {
+            auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+            if (!ui || ui->getParent() != bb) return false;
+            if (auto* c = llvm::dyn_cast<llvm::CallInst>(ui)) {
+              if (!c->getCalledFunction()) return false;
+              auto fnName = c->getCalledFunction()->getName();
+              if (!fnName.consume_front("llvm.hivm.")) return false;
+              bool isL = fnName.starts_with("vldsx1.");
+              bool isS = fnName.starts_with("vstsx1.");
+              if (!isL && !isS) return false;
+              unsigned ptrIdx = isL ? 0 : 1;
+              if (c->getArgOperand(ptrIdx) != v) return false;
+            } else if (llvm::isa<llvm::GetElementPtrInst>(ui) && isFoldableMemGEP(ui)) {
+              if (!checkUsers(ui)) return false;
+            } else {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (!checkUsers(gep)) continue;
+        int ptrReg = availFreeRegs[--regCursor];
+        uint32_t initOff = static_cast<uint32_t>(aff->constElems * elemBytes);
+        uint64_t invByteScale = aff->invElems ? aff->invScale * elemBytes : 0;
+        basePromoted.push_back({gep, baseV, initOff, aff->invElems, invByteScale, byteStride, ptrReg});
+        promotedBasePtr[gep] = ptrReg;
+        skipInsts.insert(gep);
+      }
+    }
+
+    // Detect vldsx1 / vstsx1 with GEP(invariantBase, affine(iv)) where
+    // byteStride is a positive multiple of 32 fitting in VLDI/VSTI post-inc imm.
+    for (const auto& inst : *bb) {
+      if (regCursor == 0) break;
+      auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (!call || !call->getCalledFunction()) continue;
+      auto fullName = call->getCalledFunction()->getName();
+      if (!fullName.consume_front("llvm.hivm.")) continue;
+      bool isLoad = fullName.starts_with("vldsx1.");
+      bool isStore = fullName.starts_with("vstsx1.");
+      if (!isLoad && !isStore) continue;
+      // Only promote full/packed vector loads & stores whose VLDI/VSTI
+      // post-increment immediate is scaled in 32-byte units. Single-element
+      // / broadcast dist modes (3=brc, 4=1st_b16, 5=1st_b32) use smaller
+      // hardware offset units, so dividing byteStride by 32 corrupts the
+      // post-increment stride.
+      auto distC = tryConstU32(call->getArgOperand(isLoad ? 2 : 3));
+      if (!distC || *distC == 3 || *distC == 4 || *distC == 5) continue;
+      Value ptrV = call->getArgOperand(isLoad ? 0 : 1);
+      auto offC = tryConstU32(call->getArgOperand(isLoad ? 1 : 2));
+      if (!offC) continue;
+      auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptrV);
+      if (!gep || gep->getParent() != bb || gep->getNumIndices() != 1)
+        continue;
+      if (skipInsts.count(gep)) continue;
+      uint32_t extraConstBytes = 0;
+      Value extraInvElems = nullptr;
+      uint64_t extraInvByteScale = 0;
+      std::vector<const llvm::GetElementPtrInst*> peeledGeps;
+      if (options.optVfCfg) {
+        while (gep && gep->getParent() == bb && gep->getNumIndices() == 1) {
+          auto* innerGep = llvm::dyn_cast<llvm::GetElementPtrInst>(gep->getPointerOperand());
+          if (!innerGep || innerGep->getParent() != bb) break;
+          Value idxV = gep->getOperand(1);
+          auto* idxI = llvm::dyn_cast<llvm::Instruction>(idxV);
+          if (idxI && idxI->getParent() == bb) break;
+          uint64_t eb = dl.getTypeAllocSize(gep->getSourceElementType());
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idxV)) {
+            if (ci->getSExtValue() < 0) break;
+            extraConstBytes += static_cast<uint32_t>(ci->getZExtValue() * eb);
+          } else if (!extraInvElems) {
+            extraInvElems = idxV;
+            extraInvByteScale = eb;
+          } else {
+            break;
+          }
+          peeledGeps.push_back(gep);
+          gep = innerGep;
+        }
+      }
+      if (!gep || gep->getParent() != bb || gep->getNumIndices() != 1) continue;
+      if (skipInsts.count(gep)) continue;
+      if (!options.optVfCfg && !gep->hasOneUse()) continue;
+      Value baseV = gep->getPointerOperand();
+      if (auto* bi = llvm::dyn_cast<llvm::Instruction>(baseV); bi && bi->getParent() == bb)
+        continue;
+      uint64_t elemBytes = dl.getTypeAllocSize(gep->getSourceElementType());
+      uint64_t byteStride = 0;
+      uint32_t initOff = *offC + extraConstBytes;
+      Value invElems = extraInvElems;
+      uint64_t invByteScale = extraInvByteScale;
+      if (options.foldMemOffsets) {
+        auto aff = matchAffineIV(gep->getOperand(1), loop.iv, bb,
+                                 options.optVfCfg ? &shadowIVs : nullptr);
+        if (!aff) continue;
+        if (aff->invElems && invElems) continue;
+        byteStride = aff->strideElems * elemBytes;
+        initOff = static_cast<uint32_t>(uint64_t(*offC) + extraConstBytes + aff->constElems * elemBytes);
+        if (aff->invElems) {
+          invElems = aff->invElems;
+          invByteScale = aff->invScale * elemBytes;
+        }
+      } else {
+        auto strideElems = matchLinearIVStride(gep->getOperand(1), loop.iv, bb,
+                                               options.optVfCfg ? &shadowIVs : nullptr);
+        if (!strideElems) continue;
+        byteStride = (*strideElems) * elemBytes;
+      }
+      if (byteStride == 0 || (byteStride % 32) != 0 || (byteStride / 32) > 127)
+        continue;
+      int ptrReg = availFreeRegs[--regCursor];
+      promoted.push_back({call, baseV, initOff, invElems, invByteScale, static_cast<int64_t>(byteStride / 32), ptrReg});
+      autoIncPtr[call] = {ptrReg, static_cast<int64_t>(byteStride / 32)};
+      if (!options.optVfCfg) {
+        skipInsts.insert(gep);
+      } else {
+        for (auto* pg : peeledGeps) {
+          if (pg->hasOneUse()) skipInsts.insert(pg);
+        }
+        if (gep->hasOneUse()) skipInsts.insert(gep);
+      }
+    }
+
+    // Propagate skipInsts backwards through pure scalar address-calculation ops
+    // (and GEPs whose users are all promoted auto-inc calls or skipped ops).
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (const auto& inst : *bb) {
+        if (skipInsts.count(&inst) || llvm::isa<llvm::PHINode>(inst) || inst.isTerminator())
+          continue;
+        if (!llvm::isa<llvm::ZExtInst>(inst) && !llvm::isa<llvm::SExtInst>(inst) &&
+            !llvm::isa<llvm::TruncInst>(inst) && !llvm::isa<llvm::BinaryOperator>(inst) &&
+            !(options.optVfCfg && llvm::isa<llvm::GetElementPtrInst>(inst)))
+          continue;
+        if (inst.use_empty()) continue;
+        bool allSkipped = true;
+        for (const auto* u : inst.users()) {
+          auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+          if (!ui) { allSkipped = false; break; }
+          if (skipInsts.count(ui)) continue;
+          if (options.optVfCfg) {
+            if (auto* uc = llvm::dyn_cast<llvm::CallInst>(ui); uc && autoIncPtr.count(uc))
+              continue;
+          }
+          allSkipped = false;
+          break;
+        }
+        if (allSkipped) { skipInsts.insert(&inst); grew = true; }
+      }
+    }
+
+    // Identify dead shadow IVs (all users except their own increment are skipped).
+    std::unordered_set<const llvm::PHINode*> deadShadowIVs;
+    if (options.optVfCfg) {
+      for (const auto* siv : shadowIVs) {
+        const llvm::Instruction* sivNext = shadowNextOf[siv];
+        bool used = false;
+        for (const auto* u : siv->users()) {
+          if (u == sivNext) continue;
+          if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && skipInsts.count(ui)) continue;
+          used = true;
+          break;
+        }
+        if (!used) {
+          for (const auto* u : sivNext->users()) {
+            if (u == siv) continue;
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && skipInsts.count(ui)) continue;
+            used = true;
+            break;
+          }
+        }
+        if (!used) {
+          deadShadowIVs.insert(siv);
+          skipInsts.insert(sivNext);
+        }
+      }
+    }
+
+    bool ivUsedElsewhere = false;
+    for (const auto* u : loop.iv->users()) {
+      if (u == loop.ivNext) continue;
+      if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && skipInsts.count(ui)) continue;
+      ivUsedElsewhere = true;
+      break;
+    }
+    bool ivNextUsedElsewhere = false;
+    for (const auto* u : loop.ivNext->users()) {
+      if (u == loop.iv || u == loop.cmp) continue;
+      if (options.foldMemOffsets) {
+        if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && skipInsts.count(ui)) continue;
+      }
+      ivNextUsedElsewhere = true;
+      break;
+    }
+
+    // Hoist loop-invariant 32-bit scalar constants into remaining free regs.
+    if (!alreadyHoistedConsts) {
+      hoistedConst = globalHoistedConst;
+      if (regCursor > 0) {
+        std::unordered_map<uint32_t, unsigned> constUses;
+        collectLoopHoistConsts(bb, loop, skipInsts, ivUsedElsewhere, ivNextUsedElsewhere, constUses);
+        for (const auto& bp : basePromoted) {
+          if (bp.byteStride >= 256) constUses[static_cast<uint32_t>(bp.byteStride)] += 2;
+        }
+        std::vector<std::pair<uint32_t, unsigned>> cands;
+        for (const auto& kv : constUses) {
+          if (!hoistedConst.count(kv.first)) cands.push_back(kv);
+        }
+        auto isTwoWord = [](uint32_t v) {
+          return (v >> 16) != 0;
+        };
+        std::sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+          bool twA = isTwoWord(a.first), twB = isTwoWord(b.first);
+          if (twA != twB) return twA > twB;
+          if (a.second != b.second) return a.second > b.second;
+          return a.first < b.first;
+        });
+        size_t nHoist = std::min(cands.size(), regCursor);
+        for (size_t hi = 0; hi < nHoist; ++hi) {
+          int sd = availFreeRegs[hi];
+          loadImm(sd, cands[hi].first);
+          hoistedConst[cands[hi].first] = sd;
+        }
+      }
+    }
+
+    // Helper to initialize a promoted pointer register: base + initOff + invElems * invByteScale.
+    auto initPromotedPtr = [&](int ptrReg, Value base, uint32_t initOff,
+                               Value invElems, uint64_t invByteScale) {
+      if (auto baseC = tryConstU32(base)) {
+        loadImm(ptrReg, *baseC + initOff);
+      } else {
+        int baseSN = sSrc(base, 28);
+        if (initOff == 0) {
+          if (baseSN != 64 + 2 * ptrReg) emit("SMOV", {ptrReg, baseSN, 1});
+        } else if (initOff < 256) {
+          emit("SADDI_B32", {ptrReg, baseSN, static_cast<int64_t>(initOff)});
+        } else {
+          loadImm(29, initOff);
+          emit("SADD_B32", {ptrReg, baseSN, 64 + 2 * 29});
+        }
+      }
+      if (invElems && invByteScale > 0) {
+        int invSN = sSrc(invElems, 28);
+        int termSN = invSN;
+        if (invByteScale != 1) {
+          if ((invByteScale & (invByteScale - 1)) == 0) {
+            emit("SSHLI_B32", {29, invSN, static_cast<int64_t>(__builtin_ctzll(invByteScale))});
+            termSN = 64 + 2 * 29;
+          } else if (invByteScale < 256) {
+            emit("SMULI_B32", {29, invSN, static_cast<int64_t>(invByteScale)});
+            termSN = 64 + 2 * 29;
+          } else {
+            loadImm(30, static_cast<uint32_t>(invByteScale));
+            emit("SMUL_B32", {29, invSN, 64 + 2 * 30});
+            termSN = 64 + 2 * 29;
+          }
+        }
+        emit("SADD_B32", {ptrReg, 64 + 2 * ptrReg, termSN});
+      }
+    };
+
+    // Initialize auto-increment pointer registers before VLOOPV2.
+    for (const auto& pm : promoted) {
+      initPromotedPtr(pm.ptrReg, pm.base, pm.initOff, pm.invElems, pm.invByteScale);
+    }
+
+    // Initialize promoted multi-use base pointer registers before VLOOPV2.
+    for (const auto& bp : basePromoted) {
+      initPromotedPtr(bp.ptrReg, bp.base, bp.initOff, bp.invElems, bp.invByteScale);
+    }
+
+    if (hasVloopExitClobber(bb, bb, loop.exitBB,
+                            (ivUsedElsewhere || ivNextUsedElsewhere) ? nullptr : loop.iv,
+                            deadShadowIVs.empty() ? nullptr : &deadShadowIVs)) {
+      autoIncPtr.clear();
+      promotedBasePtr.clear();
+      scratch29Val.reset();
+      scratchP7.reset();
+      scratchP0.reset();
+      if (!alreadyHoistedConsts) hoistedConst = globalHoistedConst;
+      return false;
+    }
+    int snTrip = sSrc(loop.tripCount, 28);
+    size_t vloopPos = curWord();
+    emit("VLOOPV2", {snTrip, 1, 1, 1});
+    size_t bodyStart = curWord();
+    size_t brBefore = branchEmitCount;
+    scratch29Val.reset();
+    scratchP7.reset();
+    scratchP0.reset();
+
+    for (const auto& inst : *bb) {
+      if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+      if (&inst == loop.cmp || skipInsts.count(&inst)) continue;
+      if (&inst == loop.ivNext && !ivUsedElsewhere && !ivNextUsedElsewhere) continue;
+      if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
+      else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
+      else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
+      else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) lowerVectorSelect(*sel);
+      else if (llvm::isa<llvm::BitCastInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
+               llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::PtrToIntInst>(inst) ||
+               llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst))
+        continue;
+      else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
+    }
+    for (const auto& bp : basePromoted) {
+      emitAddConst(bp.ptrReg, 64 + 2 * bp.ptrReg, static_cast<int64_t>(bp.byteStride));
+    }
+    if (ivUsedElsewhere || ivNextUsedElsewhere) {
+      emitEdgeCopies(bb, bb, nullptr, deadShadowIVs.empty() ? nullptr : &deadShadowIVs);
+    } else {
+      // Only emit non-IV loop-carried PHI copies (if any).
+      std::vector<std::pair<int, Value>> copies;
+      for (const auto& inst : *bb) {
+        auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+        if (!phi || phi == loop.iv || deadShadowIVs.count(phi)) continue;
+        Bank b = classifyDef(*phi);
+        if (b == Bank::None) continue;
+        int idx = phi->getBasicBlockIndex(bb);
+        if (idx >= 0) copies.push_back({idx, phi});
+      }
+      if (!copies.empty())
+        emitEdgeCopies(bb, bb, loop.iv, deadShadowIVs.empty() ? nullptr : &deadShadowIVs);
+    }
+    autoIncPtr.clear();
+    promotedBasePtr.clear();
+    scratch29Val.reset();
+    scratchP7.reset();
+    scratchP0.reset();
+    if (!alreadyHoistedConsts) hoistedConst = globalHoistedConst;
+    size_t bodyLen = curWord() - bodyStart;
+    if (branchEmitCount == brBefore && bodyLen >= 1 && bodyLen <= 8191) {
+      std::vector<uint8_t> body(code.begin() + 4 * bodyStart, code.end());
+      scheduleVectorLoopBody(body);
+      std::copy(body.begin(), body.end(), code.begin() + 4 * bodyStart);
+      patchWord(vloopPos, "VLOOPV2", {snTrip, static_cast<int64_t>(bodyLen), 1, 1});
+      return true;
+    }
+    return false;
+  }
+
+  struct Fixup {
+    size_t wordIdx;
+    const llvm::BasicBlock* targetBB;
+    int edgeBlockIdx;
+    bool isCond;
+    std::string opc;
+    int sn;
+  };
+  struct EdgeTask {
+    const llvm::BasicBlock* from;
+    const llvm::BasicBlock* to;
+  };
+
+  bool emitAll(bool longBranches) {
+    code.clear();
+    std::unordered_map<const llvm::BasicBlock*, size_t> bbStart;
+    std::vector<Fixup> fixups;
+    std::vector<EdgeTask> edgeTasks;
+    std::vector<size_t> edgeStarts;
+
+    auto emitJumpTo = [&](const llvm::BasicBlock* targetBB, int edgeIdx = -1) {
+      fixups.push_back({curWord(), targetBB, edgeIdx, false, "SJUMPI", 0});
+      emit("SJUMPI", {0});
+    };
+    auto emitCondJump = [&](const std::string& opc, const std::string& invOpc, int sn,
+                            const llvm::BasicBlock* targetBB, int edgeIdx = -1) {
+      if (!longBranches) {
+        fixups.push_back({curWord(), targetBB, edgeIdx, true, opc, sn});
+        emit(opc, {sn, 0});
+      } else {
+        emit(invOpc, {sn, 2});
+        emitJumpTo(targetBB, edgeIdx);
+      }
+    };
+
+    // Function-wide scalar constant hoisting for multi-BB loops and repeated
+    // 32-bit immediates when --opt-vf-cfg is enabled.
+    globalHoistedConst.clear();
+    hoistedConst.clear();
+    allTrueB32Pred = -1;
+    scratchP0.reset();
+    std::vector<int> loopFreeScalarRegs = freeScalarRegs;
+    if (options.optVfCfg && !freeScalarRegs.empty() && !rpo.empty()) {
+      std::unordered_map<const llvm::BasicBlock*, size_t> rpoIdx;
+      for (size_t i = 0; i < rpo.size(); ++i) rpoIdx[rpo[i]] = i;
+      // Mark blocks inside any natural loop (reachable backwards from a backedge).
+      std::unordered_set<const llvm::BasicBlock*> inAnyLoop;
+      for (size_t i = 0; i < rpo.size(); ++i) {
+        const auto* bb = rpo[i];
+        const auto* term = bb->getTerminator();
+        for (unsigned s = 0; s < term->getNumSuccessors(); ++s) {
+          const auto* hdr = term->getSuccessor(s);
+          auto hit = rpoIdx.find(hdr);
+          if (hit != rpoIdx.end() && hit->second <= i) {
+            for (size_t k = hit->second; k <= i; ++k) inAnyLoop.insert(rpo[k]);
+          }
+        }
+      }
+      // Reserve enough free scalar regs for single-block VLOOPV2 auto-inc pointers.
+      std::unordered_set<const llvm::BasicBlock*> simpleLoopBBs;
+      size_t maxSimpleLoopMem = 0;
+      for (size_t i = 0; i < rpo.size(); ++i) {
+        if (matchSimpleLoop(rpo[i])) {
+          simpleLoopBBs.insert(rpo[i]);
+          size_t m = 0;
+          for (const auto& inst : *rpo[i]) {
+            if (auto* c = llvm::dyn_cast<llvm::CallInst>(&inst); c && c->getCalledFunction()) {
+              auto n = c->getCalledFunction()->getName();
+              if (n.starts_with("llvm.hivm.vldsx1.") || n.starts_with("llvm.hivm.vstsx1.")) ++m;
+            }
+          }
+          maxSimpleLoopMem = std::max(maxSimpleLoopMem, m);
+        }
+      }
+      size_t reserveForLoops = maxSimpleLoopMem > 0
+          ? std::min<size_t>(maxSimpleLoopMem + 2, freeScalarRegs.size()) : 0;
+      size_t globalBudget = freeScalarRegs.size() - reserveForLoops;
+      if (globalBudget > 0) {
+        std::unordered_map<uint32_t, unsigned> weightMap;
+        std::unordered_map<uint32_t, unsigned> loopUseMap;
+        std::unordered_map<uint32_t, unsigned> rawUseMap;
+        std::unordered_set<const llvm::Instruction*> emptySkip;
+        LoopInfo dummyLoop{};
+        for (const auto* bb : rpo) {
+          // Single-block VLOOPV2 loops promote GEPs to auto-inc pointers and do
+          // their own post-promotion constant hoisting, so only count non-GEP
+          // ALU constants from them when other blocks also exist.
+          if (simpleLoopBBs.count(bb) && simpleLoopBBs.size() == 1 && rpo.size() <= 3) continue;
+          std::unordered_map<uint32_t, unsigned> bbUses;
+          if (simpleLoopBBs.count(bb)) {
+            std::unordered_set<const llvm::Instruction*> skipGeps;
+            for (const auto& inst : *bb) {
+              if (llvm::isa<llvm::GetElementPtrInst>(inst)) skipGeps.insert(&inst);
+            }
+            collectLoopHoistConsts(bb, dummyLoop, skipGeps, true, true, bbUses);
+          } else {
+            collectLoopHoistConsts(bb, dummyLoop, emptySkip, true, true, bbUses);
+          }
+          unsigned w = inAnyLoop.count(bb) ? 8u : 1u;
+          for (const auto& [val, cnt] : bbUses) {
+            weightMap[val] += cnt * w;
+            rawUseMap[val] += cnt;
+            if (inAnyLoop.count(bb)) loopUseMap[val] += cnt;
+          }
+        }
+        auto isTwoWord = [](uint32_t v) {
+          return (v >> 16) != 0;
+        };
+        std::vector<std::pair<uint32_t, unsigned>> cands;
+        for (const auto& [val, w] : weightMap) {
+          if (loopUseMap[val] > 0 || (isTwoWord(val) && rawUseMap[val] >= 2))
+            cands.push_back({val, w});
+        }
+        std::sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+          bool twA = isTwoWord(a.first), twB = isTwoWord(b.first);
+          if (twA != twB) return twA > twB;
+          if (a.second != b.second) return a.second > b.second;
+          return a.first < b.first;
+        });
+        size_t nGlobal = std::min(cands.size(), globalBudget);
+        for (size_t gi = 0; gi < nGlobal; ++gi) {
+          int sd = freeScalarRegs[gi];
+          loadImm(sd, cands[gi].first);
+          globalHoistedConst[cands[gi].first] = sd;
+          hoistedConst[cands[gi].first] = sd;
+        }
+        loopFreeScalarRegs.assign(freeScalarRegs.begin() + nGlobal, freeScalarRegs.end());
+      }
+    }
+
+    for (size_t bi = 0; bi < rpo.size(); ++bi) {
+      const auto* bb = rpo[bi];
+      const llvm::BasicBlock* nextBB = (bi + 1 < rpo.size()) ? rpo[bi + 1] : nullptr;
+      bbStart[bb] = curWord();
+      bbStored.clear();
+      scratch29Val.reset();
+      scratchP7.reset();
+      scratchP0.reset();
+
+      if (auto outer = matchOuterLoop(bb, bi)) {
+        // Reserve up to 4 free scalar regs at the tail for inner post-increment
+        // pointers; hoist inner loop scalar constants into the remaining free
+        // regs BEFORE the outer VLOOPV2 so they execute only once!
+        size_t reserveForAutoInc = std::min<size_t>(4, loopFreeScalarRegs.size());
+        size_t hoistBudget = loopFreeScalarRegs.size() - reserveForAutoInc;
+        hoistedConst = globalHoistedConst;
+        size_t nOuterHoist = 0;
+        if (hoistBudget > 0) {
+          std::unordered_map<uint32_t, unsigned> constUses;
+          std::unordered_set<const llvm::Instruction*> emptySkip;
+          collectLoopHoistConsts(outer->innerBB, outer->innerLoop, emptySkip, false, false, constUses);
+          std::vector<std::pair<uint32_t, unsigned>> cands;
+          for (const auto& kv : constUses) {
+            if (!hoistedConst.count(kv.first)) cands.push_back(kv);
+          }
+          auto isTwoWord = [](uint32_t v) {
+            int32_t sv = static_cast<int32_t>(v);
+            return sv < -32768 || sv > 32767;
+          };
+          std::sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
+            bool twA = isTwoWord(a.first), twB = isTwoWord(b.first);
+            if (twA != twB) return twA > twB;
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+          });
+          nOuterHoist = std::min(cands.size(), hoistBudget);
+          for (size_t hi = 0; hi < nOuterHoist; ++hi) {
+            int sd = loopFreeScalarRegs[hi];
+            loadImm(sd, cands[hi].first);
+            hoistedConst[cands[hi].first] = sd;
+          }
+        }
+        std::vector<int> innerFreeRegs;
+        for (size_t ri = nOuterHoist; ri < loopFreeScalarRegs.size(); ++ri)
+          innerFreeRegs.push_back(loopFreeScalarRegs[ri]);
+
+        bool outerIvUsed = false;
+        for (const auto* u : outer->iv->users())
+          if (u != outer->ivNext) { outerIvUsed = true; break; }
+        bool outerIvNextUsed = false;
+        for (const auto* u : outer->ivNext->users())
+          if (u != outer->iv && u != outer->cmp) { outerIvNextUsed = true; break; }
+
+        if (!hasVloopExitClobber(bb, outer->latch, outer->exitBB)) {
+        int snOuterTrip = sSrc(outer->tripCount, 28);
+        size_t outerVloopPos = curWord();
+        emit("VLOOPV2", {snOuterTrip, 1, 2, 1});
+        size_t outerBodyStart = curWord();
+        size_t outerBrBefore = branchEmitCount;
+
+        // Emit outer header instructions.
+        for (const auto& inst : *bb) {
+          if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+          if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
+          else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
+          else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
+          else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) lowerVectorSelect(*sel);
+          else if (llvm::isa<llvm::BitCastInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
+                   llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::PtrToIntInst>(inst) ||
+                   llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst))
+            continue;
+          else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
+        }
+        emitEdgeCopies(bb, outer->innerBB);
+
+        // Emit inner VLOOPV2 loop (level 1).
+        bool innerOk = emitSimpleLoop(outer->innerBB, outer->innerLoop, true, innerFreeRegs);
+        if (innerOk) {
+          if (outer->midBB) {
+            emitEdgeCopies(outer->innerBB, outer->midBB);
+            emitEdgeCopies(outer->midBB, outer->latch);
+          } else {
+            emitEdgeCopies(outer->innerBB, outer->latch);
+          }
+          for (const auto& inst : *outer->latch) {
+            if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+            if (&inst == outer->cmp) continue;
+            if (&inst == outer->ivNext && !outerIvUsed && !outerIvNextUsed) continue;
+            if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
+            else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
+            else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
+            else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) lowerVectorSelect(*sel);
+            else if (llvm::isa<llvm::BitCastInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
+                     llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::PtrToIntInst>(inst) ||
+                     llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst))
+              continue;
+            else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
+          }
+          emitEdgeCopies(outer->latch, bb);
+          size_t outerBodyLen = curWord() - outerBodyStart;
+          hoistedConst = globalHoistedConst;
+          if (branchEmitCount == outerBrBefore && outerBodyLen >= 1 && outerBodyLen <= 8191) {
+            patchWord(outerVloopPos, "VLOOPV2", {snOuterTrip, static_cast<int64_t>(outerBodyLen), 2, 1});
+            emitEdgeCopies(outer->latch, outer->exitBB);
+            const llvm::BasicBlock* afterLatch = (bi + outer->skipBlocks + 1 < rpo.size()) ? rpo[bi + outer->skipBlocks + 1] : nullptr;
+            if (outer->exitBB != afterLatch) emitJumpTo(outer->exitBB);
+            bi += outer->skipBlocks;
+            continue;
+          }
+        }
+        }
+        hoistedConst = globalHoistedConst;
+        code.resize(bbStart[bb] * 4);
+      }
+
+      auto loop = matchSimpleLoop(bb);
+      if (loop) {
+        if (emitSimpleLoop(bb, *loop, false, loopFreeScalarRegs)) {
+          emitEdgeCopies(bb, loop->exitBB);
+          if (loop->exitBB != nextBB) emitJumpTo(loop->exitBB);
+          continue;
+        }
+        code.resize(bbStart[bb] * 4);
+      }
+
+      size_t bbBodyStart = curWord();
+      size_t bbBrBefore = branchEmitCount;
+      for (const auto& inst : *bb) {
+        if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+        if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
+        else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
+        else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
+        else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) lowerVectorSelect(*sel);
+        else if (llvm::isa<llvm::BitCastInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
+                 llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::PtrToIntInst>(inst) ||
+                 llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst))
+          continue;
+        else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
+      }
+      if (options.scheduleBlocks && branchEmitCount == bbBrBefore) {
+        size_t bbBodyLen = curWord() - bbBodyStart;
+        if (bbBodyLen >= 2) {
+          std::vector<uint8_t> body(code.begin() + 4 * bbBodyStart, code.end());
+          scheduleVectorLoopBody(body);
+          std::copy(body.begin(), body.end(), code.begin() + 4 * bbBodyStart);
+        }
+      }
+
+      const auto* term = bb->getTerminator();
+      if (llvm::isa<llvm::ReturnInst>(term)) {
+        if (nextBB != nullptr || !edgeTasks.empty()) emitJumpTo(nullptr);
+      } else if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term)) {
+        if (!br->isConditional()) {
+          const auto* succ = br->getSuccessor(0);
+          emitEdgeCopies(bb, succ);
+          if (succ != nextBB) emitJumpTo(succ);
+        } else {
+          const auto* tBB = br->getSuccessor(0);
+          const auto* fBB = br->getSuccessor(1);
+          if (auto c = tryConstU32(br->getCondition())) {
+            const auto* succ = (*c != 0) ? tBB : fBB;
+            emitEdgeCopies(bb, succ);
+            if (succ != nextBB) emitJumpTo(succ);
+          } else {
+            int sn = sSrc(br->getCondition(), 28);
+            int edgeIdx = -1;
+            if (needsEdgeCopies(bb, tBB)) {
+              edgeIdx = static_cast<int>(edgeTasks.size());
+              edgeTasks.push_back({bb, tBB});
+            }
+            emitCondJump("SCBZI_U32_NE", "SCBZI_U32_EQ", sn, edgeIdx >= 0 ? nullptr : tBB, edgeIdx);
+            emitEdgeCopies(bb, fBB);
+            if (fBB != nextBB) emitJumpTo(fBB);
+          }
+        }
+      } else {
+        check(false, "CFG VF: unsupported terminator");
+      }
+    }
+
+    for (const auto& task : edgeTasks) {
+      edgeStarts.push_back(curWord());
+      emitEdgeCopies(task.from, task.to);
+      emitJumpTo(task.to);
+    }
+
+    size_t sendWord = curWord();
+    emit("SEND", {});
+
+    for (const auto& fx : fixups) {
+      size_t dstWord = fx.edgeBlockIdx >= 0 ? edgeStarts[fx.edgeBlockIdx]
+                     : fx.targetBB ? bbStart.at(fx.targetBB) : sendWord;
+      int64_t delta = static_cast<int64_t>(dstWord) - static_cast<int64_t>(fx.wordIdx);
+      if (fx.isCond) {
+        if (delta < -512 || delta > 511) return false;
+        patchWord(fx.wordIdx, fx.opc, {fx.sn, delta});
+      } else {
+        check(delta >= -32768 && delta <= 32767, "CFG VF: SJUMPI offset out of range");
+        patchWord(fx.wordIdx, "SJUMPI", {delta});
+      }
+    }
+    return true;
+  }
+
+public:
+  CFGVectorSelector(const llvm::Function& f, const std::vector<VFWord>& a,
+                    const llvm::CallInst* c, VFOptions opts = {})
+      : fn(f), args(a), callSite(c), options(opts), dl(f.getParent()->getDataLayout()),
+        f32(llvm::FixedVectorType::get(llvm::Type::getFloatTy(f.getContext()), 64)),
+        s32(llvm::FixedVectorType::get(llvm::Type::getInt32Ty(f.getContext()), 64)),
+        f16(llvm::FixedVectorType::get(llvm::Type::getHalfTy(f.getContext()), 128)),
+        bf16(llvm::FixedVectorType::get(llvm::Type::getBFloatTy(f.getContext()), 128)),
+        s16(llvm::FixedVectorType::get(llvm::Type::getInt16Ty(f.getContext()), 128)),
+        s8(llvm::FixedVectorType::get(llvm::Type::getInt8Ty(f.getContext()), 256)),
+        pred(llvm::FixedVectorType::get(llvm::Type::getInt1Ty(f.getContext()), 256)) {
+    vecRA.maxRegs = 32; vecRA.regBase = 0;
+    predRA.maxRegs = 7; predRA.regBase = 1;
+    scalarRA.maxRegs = 28; scalarRA.regBase = 0;
+  }
+
+  std::pair<std::vector<uint8_t>, std::vector<VFWord>> run() {
+    check(!fn.empty() && fn.getReturnType()->isVoidTy() && args.size() == fn.arg_size(),
+          "CFG VF: invalid signature");
+
+    for (const auto& arg : fn.args()) {
+      unsigned idx = arg.getArgNo();
+      if (callSite && idx < callSite->arg_size() && !arg.getType()->isPointerTy()) {
+        if (auto* c = llvm::dyn_cast<llvm::Constant>(callSite->getArgOperand(idx))) {
+          if (c->getType() == arg.getType()) {
+            constArgMap[&arg] = c;
+            continue;
+          }
+        }
+      }
+      if (std::holds_alternative<uint32_t>(args[idx])) {
+        staticPtrArgs[&arg] = std::get<uint32_t>(args[idx]);
+      } else if (arg.getType()->isIntegerTy(64)) {
+        auto [lo, hi] = allocPBSlotPair(args[idx]);
+        argPBSlot[&arg] = lo;
+        argPBHiSlot[&arg] = hi;
+      } else {
+        argPBSlot[&arg] = allocPBSlot(args[idx]);
+      }
+    }
+    if (pbWords.empty()) pbWords.push_back(uint32_t(0));
+
+    llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(&fn);
+    for (const auto* bb : rpot) {
+      bbIndex[bb] = rpo.size();
+      rpo.push_back(bb);
+    }
+
+    // Identify narrow counted-loop induction variables whose trip count fits
+    // within their integer bit-width, so zext/trunc/mask operations are no-ops.
+    for (const auto* bb : rpo) {
+      if (auto loop = matchSimpleLoop(bb)) {
+        unsigned bits = loop->iv->getType()->getIntegerBitWidth();
+        if (bits < 32) {
+          bool fits = false;
+          if (auto tc = tryConstU32(loop->tripCount); tc && *tc <= ((1u << bits) - 1u))
+            fits = true;
+          else if (options.foldMemOffsets && loop->tripCount &&
+                   loop->tripCount->getType()->isIntegerTy() &&
+                   loop->tripCount->getType()->getIntegerBitWidth() <= bits)
+            fits = true;
+          if (fits) {
+            boundedZeroExt[loop->iv] = bits;
+            boundedZeroExt[loop->ivNext] = bits;
+          }
+        }
+      }
+      if (options.optVfCfg) {
+        for (const auto& phi : bb->phis()) {
+          if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() != 2) continue;
+          unsigned bits = phi.getType()->getIntegerBitWidth();
+          if (bits >= 32 || boundedZeroExt.count(&phi)) continue;
+          int zeroIdx = -1;
+          for (unsigned i = 0; i < 2; ++i) {
+            if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValue(i));
+                ci && ci->isZero()) {
+              zeroIdx = static_cast<int>(i);
+              break;
+            }
+          }
+          if (zeroIdx < 0) continue;
+          int backIdx = 1 - zeroIdx;
+          const llvm::BasicBlock* latch = phi.getIncomingBlock(backIdx);
+          auto* add = llvm::dyn_cast<llvm::BinaryOperator>(phi.getIncomingValue(backIdx));
+          if (!add || add->getOpcode() != llvm::Instruction::Add) continue;
+          Value a0 = add->getOperand(0), a1 = add->getOperand(1);
+          bool stepOne = false;
+          if (a0 == &phi) {
+            if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(a1); c1 && c1->isOne()) stepOne = true;
+          } else if (a1 == &phi) {
+            if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(a0); c0 && c0->isOne()) stepOne = true;
+          }
+          if (!stepOne) continue;
+          auto* br = llvm::dyn_cast<llvm::BranchInst>(latch->getTerminator());
+          if (!br || !br->isConditional()) continue;
+          if (br->getSuccessor(0) != bb && br->getSuccessor(1) != bb) continue;
+          auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+          if (!cmp) continue;
+          Value lhs = cmp->getOperand(0), rhs = cmp->getOperand(1);
+          auto pred = cmp->getPredicate();
+          if (rhs == add) { std::swap(lhs, rhs); pred = llvm::ICmpInst::getSwappedPredicate(pred); }
+          if (lhs != add) continue;
+          if (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE ||
+              pred == llvm::ICmpInst::ICMP_ULT) {
+            if (auto tc = tryConstU32(rhs); tc && *tc <= ((1u << bits) - 1u)) {
+              boundedZeroExt[&phi] = bits;
+              boundedZeroExt[add] = bits;
+            }
+          }
+        }
+      }
+    }
+
+    // Fuse vpack.x.v128i16(src16, 0) + vstsx1.v256i8(packed, ptr, off, 0, 0, pset.b8(8))
+    // into VSTI(src16, ..., dist=6, PUNPACK(pset.b8(8))) when --opt-vf-cfg is enabled.
+    fusedPackB16.clear();
+    fusedNarrowStore.clear();
+    fusedNarrowPred.clear();
+    if (options.optVfCfg) {
+      std::unordered_map<const llvm::CallInst*, std::vector<std::pair<const llvm::CallInst*, const llvm::CallInst*>>> byPred;
+      for (const auto* bb : rpo) {
+        for (const auto& inst : *bb) {
+          auto* st = llvm::dyn_cast<llvm::CallInst>(&inst);
+          if (!st || !st->getCalledFunction() || st->getCalledFunction()->getName() != "llvm.hivm.vstsx1.v256i8")
+            continue;
+          auto distC = tryConstU32(st->getArgOperand(3));
+          if (!distC || *distC != 0) continue;
+          auto* pset = llvm::dyn_cast<llvm::CallInst>(canon(st->getArgOperand(5)));
+          if (!pset || !pset->getCalledFunction() || pset->getCalledFunction()->getName() != "llvm.hivm.pset.b8")
+            continue;
+          auto patC = tryConstU32(pset->getArgOperand(0));
+          if (!patC || *patC != 8) continue;
+          const llvm::Value* val = st->getArgOperand(0);
+          while (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(val)) val = bc->getOperand(0);
+          auto* pack = llvm::dyn_cast<llvm::CallInst>(val);
+          if (!pack || !pack->getCalledFunction() || pack->getCalledFunction()->getName() != "llvm.hivm.vpack.x.v128i16")
+            continue;
+          auto halfC = tryConstU32(pack->getArgOperand(1));
+          if (!halfC || *halfC != 0) continue;
+          // Ensure pack is only consumed by this store (directly or via single-use bitcast).
+          bool singleStore = false;
+          if (pack->hasOneUse()) {
+            const llvm::User* u = *pack->user_begin();
+            if (u == st) singleStore = true;
+            else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(u); bc && bc->hasOneUse() && *bc->user_begin() == st)
+              singleStore = true;
+          }
+          if (!singleStore) continue;
+          byPred[pset].push_back({st, pack});
+        }
+      }
+      for (const auto& [pset, pairs] : byPred) {
+        if (pset->getNumUses() == pairs.size()) {
+          fusedNarrowPred.insert(pset);
+          for (auto [st, pack] : pairs) {
+            fusedNarrowStore.insert(st);
+            fusedPackB16.insert(pack);
+          }
+        }
+      }
+    }
+
+    if (!allocateBank(Bank::Pred, predRA)) {
+      rematPreds = true;
+      predRA.maxRegs = 6;
+      check(allocateBank(Bank::Pred, predRA), "CFG VF: predicate register exhaustion");
+      for (auto* bb : rpo) {
+        for (const auto& inst : *bb) {
+          if (isRematPred(&inst)) {
+            auto* c = llvm::dyn_cast<llvm::CallInst>(&inst);
+            if (c && c->getCalledFunction() &&
+                c->getCalledFunction()->getName().starts_with("llvm.hivm.vcmp."))
+              rematPredUsesVecScratch = true;
+          }
+        }
+      }
+      if (rematPredUsesVecScratch) vecRA.maxRegs = 30;
+    }
+    // Identify entry-block all-true pset.b32(0) whose physical pred reg is never overwritten.
+    uniqueEntryAllTrueB32.clear();
+    if (!predRA.color.empty() && !rpo.empty()) {
+      std::array<int, 8> colorCnt{};
+      for (int c : predRA.color)
+        if (c >= 0 && c < 8) ++colorCnt[c];
+      for (const auto& inst : *rpo[0]) {
+        if (isAllTrueB32Pred(&inst)) {
+          auto it = predRA.vregOf.find(&inst);
+          if (it != predRA.vregOf.end() && colorCnt[predRA.color[it->second]] == 1)
+            uniqueEntryAllTrueB32.insert(&inst);
+        }
+      }
+    }
+    auto assignScalarFPScratchRegs = [&](int scratchUpper) -> bool {
+      scalarFPScratchReg.clear();
+      const size_t nV = vecRA.valOf.size();
+      const size_t nWords = (nV + 63) / 64;
+      for (size_t bi = 0; bi < rpo.size(); ++bi) {
+        const auto* bb = rpo[bi];
+        bool bbNeedsScratch = false;
+        for (const auto& inst : *bb) {
+          auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+          if (!bin || !bin->getType()->isFloatTy()) continue;
+          auto opc = bin->getOpcode();
+          if (opc != llvm::Instruction::FSub && opc != llvm::Instruction::FDiv) continue;
+          Value a = canon(bin->getOperand(0)), b = canon(bin->getOperand(1));
+          bool aVec = vecRA.vregOf.count(a) > 0;
+          bool bVec = vecRA.vregOf.count(b) > 0;
+          if (opc == llvm::Instruction::FSub && !bVec && tryConstU32(b).has_value()) continue;
+          if (aVec && bVec) continue;
+          int vd = vDst(&inst);
+          if (aVec && !bVec && vd != vecRA.color[vecRA.vregOf.at(a)]) continue;
+          if (!aVec && bVec && vd != vecRA.color[vecRA.vregOf.at(b)]) continue;
+          bbNeedsScratch = true;
+          break;
+        }
+        if (!bbNeedsScratch) continue;
+        std::vector<uint64_t> live(nWords, 0);
+        auto setBit = [](std::vector<uint64_t>& bs, int id) { bs[id / 64] |= (1ULL << (id % 64)); };
+        auto clrBit = [](std::vector<uint64_t>& bs, int id) { bs[id / 64] &= ~(1ULL << (id % 64)); };
+        for (const auto* succ : llvm::successors(bb)) {
+          auto sit = bbIndex.find(succ);
+          if (sit == bbIndex.end()) continue;
+          size_t si = sit->second;
+          for (size_t w = 0; w < nWords; ++w)
+            live[w] |= (vecRA.liveIn[si][w] & ~vecRA.phiDef[si][w]);
+          for (const auto& phi : succ->phis()) {
+            int idx = phi.getBasicBlockIndex(bb);
+            if (idx >= 0) {
+              auto it = vecRA.vregOf.find(canon(phi.getIncomingValue(idx)));
+              if (it != vecRA.vregOf.end()) setBit(live, it->second);
+            }
+          }
+        }
+        for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
+          const auto& inst = *it;
+          if (llvm::isa<llvm::PHINode>(inst)) continue;
+          if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
+              bin && bin->getType()->isFloatTy() &&
+              (bin->getOpcode() == llvm::Instruction::FSub ||
+               bin->getOpcode() == llvm::Instruction::FDiv)) {
+            Value a = canon(bin->getOperand(0)), b = canon(bin->getOperand(1));
+            bool aVec = vecRA.vregOf.count(a) > 0;
+            bool bVec = vecRA.vregOf.count(b) > 0;
+            bool foldSub = (bin->getOpcode() == llvm::Instruction::FSub && !bVec && tryConstU32(b).has_value());
+            if (!foldSub && !(aVec && bVec)) {
+              int vd = vDst(&inst);
+              bool needTmp = (!aVec && !bVec) ||
+                             (aVec && !bVec && vd == vecRA.color[vecRA.vregOf.at(a)]) ||
+                             (!aVec && bVec && vd == vecRA.color[vecRA.vregOf.at(b)]);
+              if (needTmp) {
+                uint32_t busy = (1u << vd);
+                if (aVec) busy |= (1u << vecRA.color[vecRA.vregOf.at(a)]);
+                if (bVec) busy |= (1u << vecRA.color[vecRA.vregOf.at(b)]);
+                for (size_t w = 0; w < nWords; ++w) {
+                  uint64_t bits = live[w];
+                  while (bits) {
+                    int v = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    if (vecRA.color[v] >= 0) busy |= (1u << vecRA.color[v]);
+                  }
+                }
+                int pick = -1;
+                for (int r = scratchUpper - 1; r >= 0; --r) {
+                  if (!((busy >> r) & 1u)) { pick = r; break; }
+                }
+                if (pick < 0) return false;
+                scalarFPScratchReg[&inst] = pick;
+              }
+            }
+          }
+          if (auto dit = vecRA.vregOf.find(&inst); dit != vecRA.vregOf.end())
+            clrBit(live, dit->second);
+          for (const auto& op : inst.operands()) {
+            auto uit = vecRA.vregOf.find(canon(op.get()));
+            if (uit != vecRA.vregOf.end()) setBit(live, uit->second);
+          }
+        }
+      }
+      return true;
+    };
+    auto allocVecAndScratch = [&]() -> bool {
+      if (!allocateBank(Bank::Vec, vecRA)) return false;
+      if (assignScalarFPScratchRegs(vecRA.maxRegs)) return true;
+      if (vecRA.maxRegs > 1) {
+        int scratchReg = vecRA.maxRegs - 1;
+        vecRA.maxRegs = scratchReg;
+        if (!allocateBank(Bank::Vec, vecRA)) return false;
+        return assignScalarFPScratchRegs(scratchReg + 1);
+      }
+      return false;
+    };
+    if (!allocVecAndScratch()) {
+      rematBroadcasts = true;
+      vecRA.maxRegs = 30;
+      if (!allocVecAndScratch()) {
+        rematReadonlyLoads = true;
+        vecRA.maxRegs = 30;
+        check(allocVecAndScratch(), "CFG VF: vector register exhaustion");
+      }
+    }
+    if (!allocateBank(Bank::Scalar, scalarRA)) {
+      rematScalarConstOff = true;
+      check(allocateBank(Bank::Scalar, scalarRA), "CFG VF: scalar register exhaustion");
+    }
+    uint32_t usedScalarMask = 0;
+    for (int c : scalarRA.color)
+      if (c >= 0 && c < 28) usedScalarMask |= (1u << c);
+    freeScalarRegs.clear();
+    for (int r = 0; r < 28; ++r)
+      if (!((usedScalarMask >> r) & 1u)) freeScalarRegs.push_back(r);
+
+    if (!emitAll(false)) {
+      check(emitAll(true), "CFG VF: failed to layout branches");
+    }
+    cleanupVFCode(code);
+    return {std::move(code), std::move(pbWords)};
+  }
+};
+
+// Post-emission machine-level VF scalar setup cleanup & VLOOPV2 scalar LICM.
+// Performs:
+//  1. Redundant SMOVK Sd, #0, #1 elision when preceded by SMOVI Sd in same block.
+//  2. Prologue single-def read-only SMOVI/SMOVI+SMOVK constant deduplication.
+//  3. VLOOPV2 loop-invariant pure scalar op hoisting into the preheader.
+//  4. Fixed-point dead pure scalar def DCE (e.g. unused VLOOPV2 IV inits).
+// All SJUMPI, SCBZI_* branch offsets and VLOOPV2 body lengths are remapped
+// exactly; if any offset or loop invariant cannot be preserved, `code` is
+// left unmodified.
+struct VfScalarEffect {
+  uint32_t sRead = 0;
+  uint32_t sWrite = 0;
+  bool pureScalarDef = false;
+  bool isCtrl = false;
+  bool unsupportedCtrl = false;
+  bool unknown = false;
+};
+
+static VfScalarEffect analyzeVfScalarOp(const Decoded& op) {
+  VfScalarEffect e;
+  const std::string_view s = op.opcode;
+  const auto& a = op.operands;
+  auto starts = [&](std::string_view p) {
+    return s.size() >= p.size() && s.substr(0, p.size()) == p;
+  };
+  auto addSD = [&](uint32_t& m, int64_t r) {
+    if (r >= 0 && r < 32) m |= (1u << r);
+  };
+  auto addSN = [&](uint32_t& m, int64_t sn) {
+    if (sn >= 64) {
+      int64_t r = (sn - 64) / 2;
+      if (r >= 0 && r < 32) m |= (1u << r);
+    }
+  };
+  auto addBase = [&](uint32_t& m, int64_t b) {
+    if (b >= 32 && b < 64) m |= (1u << (b - 32));
+  };
+
+  if (s == "SEND" || s == "SJUMPI") {
+    e.isCtrl = true;
+    return e;
+  }
+  if (starts("SCBZI_") && a.size() >= 2) {
+    e.isCtrl = true;
+    addSN(e.sRead, a[0]);
+    return e;
+  }
+  if (starts("SCBZ_") || starts("SEXT_") || s == "SJUMP") {
+    e.isCtrl = true;
+    e.unsupportedCtrl = true;
+    return e;
+  }
+  if (s == "VLOOPV2" && a.size() >= 4) {
+    e.isCtrl = true;
+    addSN(e.sRead, a[0]);
+    return e;
+  }
+  if (starts("SMEM_BAR_") || s == "SNOP") return e;
+
+  // Scalar instructions
+  if (s == "SMOVI" && a.size() >= 2) {
+    addSD(e.sWrite, a[0]);
+    e.pureScalarDef = true;
+    return e;
+  }
+  if (s == "SMOVK" && a.size() >= 3) {
+    addSD(e.sRead, a[0]);
+    addSD(e.sWrite, a[0]);
+    e.pureScalarDef = true;
+    return e;
+  }
+  if ((s == "SMOV" || starts("SABS_") || starts("SNOT_") ||
+       s == "SSIGNEXT" || s == "SZEROEXT") && a.size() >= 2) {
+    addSD(e.sWrite, a[0]);
+    addSN(e.sRead, a[1]);
+    e.pureScalarDef = true;
+    return e;
+  }
+  if ((starts("SADDI_") || starts("SSUBI_") || starts("SMULI_") ||
+       starts("SMULLI_") || starts("SSHLI_") || starts("SSHRI_")) && a.size() >= 3) {
+    addSD(e.sWrite, a[0]);
+    addSN(e.sRead, a[1]);
+    e.pureScalarDef = true;
+    return e;
+  }
+  if ((starts("SADD_") || starts("SSUB_") || starts("SMUL_") ||
+       starts("SMULL_") || starts("SSHL_") || starts("SSHR_") ||
+       starts("SAND_") || starts("SOR_") || starts("SXOR_") ||
+       starts("SCMP_") || starts("SMAX_") || starts("SMIN_")) && a.size() >= 3) {
+    addSD(e.sWrite, a[0]);
+    addSN(e.sRead, a[1]);
+    addSN(e.sRead, a[2]);
+    e.pureScalarDef = true;
+    return e;
+  }
+  if (starts("SLDI_") && a.size() >= 4) {
+    addSD(e.sWrite, a[0]);
+    addBase(e.sRead, a[1]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (starts("SLD_") && a.size() >= 4) {
+    addSD(e.sWrite, a[0]);
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (starts("SSTI_") && a.size() >= 4) {
+    addSD(e.sRead, a[0]);
+    addBase(e.sRead, a[1]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (starts("SST_") && a.size() >= 4) {
+    addSD(e.sRead, a[0]);
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (!s.empty() && s[0] == 'S') {
+    e.unknown = true;
+    return e;
+  }
+
+  // Predicate instructions reading scalar regs
+  if (s == "PLT" && a.size() >= 3) {
+    addSN(e.sRead, a[1]);
+    return e;
+  }
+  if ((s == "PLD" || s == "PST" || starts("PSTU_")) && a.size() >= 2) {
+    addBase(e.sRead, a[1]);
+    return e;
+  }
+  if ((s == "PLDI" || s == "PSTI") && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    if (a[4] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if ((s == "PLDS" || s == "PSTS") && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[4] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+
+  // Vector instructions reading/writing scalar regs
+  if (s == "VAG" && a.size() >= 4) {
+    addSD(e.sWrite, a[0]);
+    addSD(e.sRead, a[1]);
+    addSD(e.sRead, a[2]);
+    addSD(e.sRead, a[3]);
+    return e;
+  }
+  if ((s == "VBR" || starts("VCI_") || s == "VDUPS" || starts("VDUPS_")) && a.size() >= 2) {
+    addSN(e.sRead, a[1]);
+    return e;
+  }
+  if ((s == "VADDS" || starts("VADDS_") || s == "VMULS" || starts("VMULS_") ||
+       starts("VMAXS_") || starts("VMINS_") || starts("VAXPY_") ||
+       starts("VLRELU_") || starts("VCMPS_") || starts("VRNDS_") ||
+       starts("VSADDS_") || starts("VSHLS_") || starts("VSHRS_")) && a.size() >= 3) {
+    addSN(e.sRead, a[2]);
+    return e;
+  }
+  if (s == "VLDI" && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    if (a[4] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VLDS" && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[4] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VSTI" && a.size() >= 6) {
+    addBase(e.sRead, a[1]);
+    if (a[5] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VSTS" && a.size() >= 6) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[5] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (starts("VSSTB_") && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[4] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VSTAI" && a.size() >= 4) {
+    addBase(e.sRead, a[1]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VSTAS" && a.size() >= 4) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    if (a[3] != 0) addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VLDUI" && a.size() >= 4) {
+    addBase(e.sRead, a[2]);
+    addBase(e.sWrite, a[2]);
+    return e;
+  }
+  if (s == "VLDUS" && a.size() >= 4) {
+    addBase(e.sRead, a[2]);
+    addBase(e.sRead, a[3]);
+    addBase(e.sWrite, a[2]);
+    return e;
+  }
+  if (s == "VSTUI" && a.size() >= 4) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VSTUS" && a.size() >= 4) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[2]);
+    addBase(e.sWrite, a[1]);
+    return e;
+  }
+  if (s == "VLDU" && a.size() >= 5) {
+    addBase(e.sRead, a[1]);
+    addBase(e.sRead, a[4]);
+    return e;
+  }
+  if ((s == "VLD" || s == "VLDA" || s == "VLDAS" || s == "VSST" ||
+       s == "VST" || s == "VSTA" || s == "VSTU" ||
+       starts("VGATHER") || starts("VSCATTER")) && a.size() >= 2) {
+    addBase(e.sRead, a[1]);
+    return e;
+  }
+  return e;
+}
+
+static bool rewriteVfScalarRead(Decoded& op, int fromReg, int toReg) {
+  const std::string_view s = op.opcode;
+  auto& a = op.operands;
+  auto starts = [&](std::string_view p) {
+    return s.size() >= p.size() && s.substr(0, p.size()) == p;
+  };
+  bool changed = false;
+  auto rwSN = [&](size_t idx) {
+    if (idx < a.size() && a[idx] == 64 + 2 * fromReg) {
+      a[idx] = 64 + 2 * toReg;
+      changed = true;
+    }
+  };
+  auto rwBase = [&](size_t idx) {
+    if (idx < a.size() && a[idx] == 32 + fromReg) {
+      a[idx] = 32 + toReg;
+      changed = true;
+    }
+  };
+  auto rwSD = [&](size_t idx) {
+    if (idx < a.size() && a[idx] == fromReg) {
+      a[idx] = toReg;
+      changed = true;
+    }
+  };
+
+  if (starts("SCBZI_") || s == "VLOOPV2") { rwSN(0); return changed; }
+  if (s == "SMOV" || starts("SABS_") || starts("SNOT_") || s == "SSIGNEXT" || s == "SZEROEXT" ||
+      starts("SADDI_") || starts("SSUBI_") || starts("SMULI_") ||
+      starts("SMULLI_") || starts("SSHLI_") || starts("SSHRI_")) {
+    rwSN(1);
+    return changed;
+  }
+  if (starts("SADD_") || starts("SSUB_") || starts("SMUL_") || starts("SMULL_") ||
+      starts("SSHL_") || starts("SSHR_") || starts("SAND_") || starts("SOR_") ||
+      starts("SXOR_") || starts("SCMP_") || starts("SMAX_") || starts("SMIN_")) {
+    rwSN(1); rwSN(2);
+    return changed;
+  }
+  if (starts("SLDI_")) { if (a[3] == 0) rwBase(1); return changed; }
+  if (starts("SLD_")) { if (a[3] == 0) rwBase(1); rwBase(2); return changed; }
+  if (starts("SSTI_")) { rwSD(0); if (a[3] == 0) rwBase(1); return changed; }
+  if (starts("SST_")) { rwSD(0); if (a[3] == 0) rwBase(1); rwBase(2); return changed; }
+  if (s == "PLT") { rwSN(1); return changed; }
+  if (s == "PLD" || s == "PST" || starts("PSTU_")) { rwBase(1); return changed; }
+  if (s == "PLDI" || s == "PSTI") { if (a[4] == 0) rwBase(1); return changed; }
+  if (s == "PLDS" || s == "PSTS") { if (a[4] == 0) rwBase(1); rwBase(2); return changed; }
+  if (s == "VAG") { rwSD(1); rwSD(2); rwSD(3); return changed; }
+  if (s == "VBR" || starts("VCI_") || s == "VDUPS" || starts("VDUPS_")) { rwSN(1); return changed; }
+  if (s == "VADDS" || starts("VADDS_") || s == "VMULS" || starts("VMULS_") ||
+      starts("VMAXS_") || starts("VMINS_") || starts("VAXPY_") ||
+      starts("VLRELU_") || starts("VCMPS_") || starts("VRNDS_") ||
+      starts("VSADDS_") || starts("VSHLS_") || starts("VSHRS_")) {
+    rwSN(2);
+    return changed;
+  }
+  if (s == "VLDI") { if (a[4] == 0) rwBase(1); return changed; }
+  if (s == "VLDS") { if (a[4] == 0) rwBase(1); rwBase(2); return changed; }
+  if (s == "VSTI") { if (a[5] == 0) rwBase(1); return changed; }
+  if (s == "VSTS") { if (a[5] == 0) rwBase(1); rwBase(2); return changed; }
+  if (starts("VSSTB_")) { if (a[4] == 0) rwBase(1); rwBase(2); return changed; }
+  if (s == "VSTAI") { if (a[3] == 0) rwBase(1); return changed; }
+  if (s == "VSTAS") { if (a[3] == 0) rwBase(1); rwBase(2); return changed; }
+  if (s == "VLDUS") { rwBase(3); return changed; }
+  if (s == "VSTUS") { rwBase(2); return changed; }
+  if (s == "VLDU") { rwBase(1); rwBase(4); return changed; }
+  if (s == "VLD" || s == "VLDA" || s == "VLDAS" || s == "VSST" ||
+      s == "VST" || s == "VSTA" || s == "VSTU" ||
+      starts("VGATHER") || starts("VSCATTER")) {
+    rwBase(1);
+    return changed;
+  }
+  return changed;
+}
+
+static void cleanupVFCode(std::vector<uint8_t>& code) {
+  if (code.size() < 8 || (code.size() % 4) != 0) return;
+  auto rebuild = [](const std::vector<Decoded>& insns,
+                    const std::vector<int>& branchTarget,
+                    const std::vector<int>& vloopEnd,
+                    const std::vector<bool>& dead,
+                    std::vector<uint8_t>& out) -> bool {
+    const size_t n = insns.size();
+    std::vector<int> oldToNew(n + 1, 0);
+    int cur = 0;
+    for (size_t i = 0; i < n; ++i) {
+      oldToNew[i] = cur;
+      if (!dead[i]) ++cur;
+    }
+    oldToNew[n] = cur;
+    std::vector<uint8_t> res;
+    res.reserve(static_cast<size_t>(cur) * 4);
+    for (size_t i = 0; i < n; ++i) {
+      if (dead[i]) continue;
+      Decoded op = insns[i];
+      int ni = oldToNew[i];
+      if (op.opcode == "SJUMPI") {
+        int tgt = branchTarget[i];
+        if (tgt < 0 || static_cast<size_t>(tgt) > n) return false;
+        int64_t delta = static_cast<int64_t>(oldToNew[tgt]) - ni;
+        if (delta < -32768 || delta > 32767) return false;
+        op.operands[0] = delta;
+      } else if (op.opcode.rfind("SCBZI_", 0) == 0) {
+        int tgt = branchTarget[i];
+        if (tgt < 0 || static_cast<size_t>(tgt) > n) return false;
+        int64_t delta = static_cast<int64_t>(oldToNew[tgt]) - ni;
+        if (delta < -512 || delta > 511) return false;
+        op.operands[1] = delta;
+      } else if (op.opcode == "VLOOPV2") {
+        int end = vloopEnd[i];
+        if (end < 0 || static_cast<size_t>(end) > n) return false;
+        int64_t newLen = static_cast<int64_t>(oldToNew[end]) - (ni + 1);
+        if (newLen < 1 || newLen > 8191) return false;
+        op.operands[1] = newLen;
+      }
+      auto bytes = encode(op.opcode, op.operands);
+      if (bytes.size() != 4) return false;
+      res.insert(res.end(), bytes.begin(), bytes.end());
+    }
+    out = std::move(res);
+    return true;
+  };
+
+  auto decodeAll = [](const std::vector<uint8_t>& buf,
+                      std::vector<Decoded>& insns,
+                      std::vector<VfScalarEffect>& eff,
+                      std::vector<int>& branchTarget,
+                      std::vector<int>& vloopEnd,
+                      std::vector<bool>& isTarget) -> bool {
+    const size_t n = buf.size() / 4;
+    insns.clear(); insns.reserve(n);
+    eff.clear(); eff.reserve(n);
+    branchTarget.assign(n, -1);
+    vloopEnd.assign(n, -1);
+    isTarget.assign(n + 1, false);
+    for (size_t i = 0; i < n; ++i) {
+      auto d = decode({buf.begin() + 4 * i, buf.begin() + 4 * i + 4}, Domain::Vector);
+      auto e = analyzeVfScalarOp(d);
+      if (e.unsupportedCtrl || e.unknown) return false;
+      if (d.opcode == "SJUMPI") {
+        int tgt = static_cast<int>(i) + static_cast<int>(d.operands[0]);
+        if (tgt < 0 || static_cast<size_t>(tgt) > n) return false;
+        branchTarget[i] = tgt;
+        isTarget[tgt] = true;
+      } else if (d.opcode.rfind("SCBZI_", 0) == 0) {
+        int tgt = static_cast<int>(i) + static_cast<int>(d.operands[1]);
+        if (tgt < 0 || static_cast<size_t>(tgt) > n) return false;
+        branchTarget[i] = tgt;
+        isTarget[tgt] = true;
+      } else if (d.opcode == "VLOOPV2") {
+        int end = static_cast<int>(i) + 1 + static_cast<int>(d.operands[1]);
+        if (end <= static_cast<int>(i) + 1 || static_cast<size_t>(end) > n) return false;
+        vloopEnd[i] = end;
+      }
+      insns.push_back(std::move(d));
+      eff.push_back(e);
+    }
+    return true;
+  };
+
+  // Phase 1: Redundant SMOVK #0,#1 elision, prologue constant dedup, and dead scalar DCE.
+  {
+    std::vector<Decoded> insns;
+    std::vector<VfScalarEffect> eff;
+    std::vector<int> branchTarget, vloopEnd;
+    std::vector<bool> isTarget;
+    if (!decodeAll(code, insns, eff, branchTarget, vloopEnd, isTarget)) return;
+    const size_t n = insns.size();
+    std::vector<bool> dead(n, false);
+    bool anyChanged = false;
+
+    auto canDelete = [&](size_t idx) -> bool {
+      for (size_t h = 0; h < idx; ++h) {
+        if (vloopEnd[h] > static_cast<int>(idx)) {
+          int alive = 0;
+          for (size_t k = h + 1; k < static_cast<size_t>(vloopEnd[h]); ++k)
+            if (!dead[k] && k != idx) ++alive;
+          if (alive == 0) return false;
+        }
+      }
+      return true;
+    };
+
+    // Pass A: Elide redundant SMOVK Sd, #0, #1 when preceded by SMOVI Sd in same block.
+    for (size_t i = 0; i < n; ++i) {
+      if (insns[i].opcode == "SMOVK" && insns[i].operands[1] == 0 && insns[i].operands[2] == 1) {
+        int sd = static_cast<int>(insns[i].operands[0]);
+        bool precededBySmovi = false;
+        for (size_t j = i; j-- > 0;) {
+          if (isTarget[j + 1] || eff[j].isCtrl) break;
+          bool crossesLoopEnd = false;
+          for (size_t h = 0; h < j; ++h)
+            if (vloopEnd[h] == static_cast<int>(j + 1)) { crossesLoopEnd = true; break; }
+          if (crossesLoopEnd) break;
+          if ((eff[j].sWrite >> sd) & 1u) {
+            if (insns[j].opcode == "SMOVI") precededBySmovi = true;
+            break;
+          }
+        }
+        if (precededBySmovi && canDelete(i)) {
+          dead[i] = true;
+          anyChanged = true;
+        }
+      }
+    }
+
+    // Pass B: Deduplicate identical single-def read-only SMOVI / SMOVI+SMOVK constants
+    // materialized in the VF prologue.
+    std::array<int, 32> writeCnt{};
+    std::array<int, 32> firstWriteIdx{};
+    firstWriteIdx.fill(-1);
+    std::array<int, 32> secondWriteIdx{};
+    secondWriteIdx.fill(-1);
+    for (size_t i = 0; i < n; ++i) {
+      if (dead[i]) continue;
+      uint32_t w = eff[i].sWrite;
+      while (w) {
+        int r = __builtin_ctz(w);
+        w &= w - 1;
+        if (writeCnt[r] == 0) firstWriteIdx[r] = static_cast<int>(i);
+        else if (writeCnt[r] == 1) secondWriteIdx[r] = static_cast<int>(i);
+        ++writeCnt[r];
+      }
+    }
+    auto getSingleDefConst = [&](int r, uint32_t& outVal) -> bool {
+      if (writeCnt[r] == 1) {
+        int idx = firstWriteIdx[r];
+        if (insns[idx].opcode != "SMOVI") return false;
+        outVal = static_cast<uint32_t>(insns[idx].operands[1]) & 0xffffu;
+        return true;
+      }
+      if (writeCnt[r] == 2) {
+        int i0 = firstWriteIdx[r], i1 = secondWriteIdx[r];
+        if (insns[i0].opcode != "SMOVI" || insns[i1].opcode != "SMOVK") return false;
+        if (insns[i1].operands[2] != 1) return false;
+        // Ensure no read of r or control flow between SMOVI and SMOVK.
+        for (int k = i0 + 1; k < i1; ++k) {
+          if (dead[k]) continue;
+          if (isTarget[k] || eff[k].isCtrl || ((eff[k].sRead >> r) & 1u)) return false;
+        }
+        uint32_t lo = static_cast<uint32_t>(insns[i0].operands[1]) & 0xffffu;
+        uint32_t hi = static_cast<uint32_t>(insns[i1].operands[1]) & 0xffffu;
+        outVal = lo | (hi << 16);
+        return true;
+      }
+      return false;
+    };
+    size_t prologueEnd = 0;
+    while (prologueEnd < n && !eff[prologueEnd].isCtrl && (prologueEnd == 0 || !isTarget[prologueEnd])) {
+      ++prologueEnd;
+    }
+    std::unordered_map<uint32_t, int> prologueConstReg;
+    for (int r = 0; r < 32; ++r) {
+      uint32_t val = 0;
+      if (!getSingleDefConst(r, val)) continue;
+      int defEnd = (writeCnt[r] == 2) ? secondWriteIdx[r] : firstWriteIdx[r];
+      if (defEnd >= 0 && static_cast<size_t>(defEnd) < prologueEnd) {
+        auto [it, inserted] = prologueConstReg.emplace(val, r);
+        if (!inserted && it->second != r) {
+          int canonR = it->second;
+          for (size_t i = 0; i < n; ++i) {
+            if (dead[i] || insns[i].opcode == "SMOVK") continue;
+            if (rewriteVfScalarRead(insns[i], r, canonR)) {
+              eff[i] = analyzeVfScalarOp(insns[i]);
+              anyChanged = true;
+            }
+          }
+        }
+      }
+    }
+    // Also deduplicate any later single-def read-only constant matching a prologue constant.
+    for (int r = 0; r < 32; ++r) {
+      uint32_t val = 0;
+      if (!getSingleDefConst(r, val)) continue;
+      auto it = prologueConstReg.find(val);
+      if (it != prologueConstReg.end() && it->second != r) {
+        int canonR = it->second;
+        for (size_t i = 0; i < n; ++i) {
+          if (dead[i] || insns[i].opcode == "SMOVK") continue;
+          if (rewriteVfScalarRead(insns[i], r, canonR)) {
+            eff[i] = analyzeVfScalarOp(insns[i]);
+            anyChanged = true;
+          }
+        }
+      }
+    }
+
+    // Pass D: Fixed-point dead pure scalar def DCE.
+    bool dceChanged = true;
+    while (dceChanged) {
+      dceChanged = false;
+      uint32_t readMask = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (dead[i]) continue;
+        if (insns[i].opcode == "SMOVK") continue;
+        readMask |= eff[i].sRead;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        if (dead[i] || !eff[i].pureScalarDef) continue;
+        int sd = static_cast<int>(insns[i].operands[0]);
+        if (sd >= 0 && sd < 32 && !((readMask >> sd) & 1u) && canDelete(i)) {
+          dead[i] = true;
+          dceChanged = true;
+          anyChanged = true;
+        }
+      }
+    }
+
+    if (anyChanged) {
+      std::vector<uint8_t> rebuilt;
+      if (rebuild(insns, branchTarget, vloopEnd, dead, rebuilt)) {
+        code = std::move(rebuilt);
+      }
+    }
+  }
+
+  // Phase 2: Machine-level VLOOPV2 loop-invariant pure scalar hoisting.
+  for (int pass = 0; pass < 4; ++pass) {
+    std::vector<Decoded> insns;
+    std::vector<VfScalarEffect> eff;
+    std::vector<int> branchTarget, vloopEnd;
+    std::vector<bool> isTarget;
+    if (!decodeAll(code, insns, eff, branchTarget, vloopEnd, isTarget)) return;
+    const size_t n = insns.size();
+
+    // Find innermost VLOOPV2 loops first.
+    std::vector<size_t> loops;
+    for (size_t i = 0; i < n; ++i) {
+      if (vloopEnd[i] > 0) loops.push_back(i);
+    }
+    if (loops.empty()) break;
+    std::sort(loops.begin(), loops.end(), [&](size_t a, size_t b) {
+      return (vloopEnd[a] - static_cast<int>(a)) < (vloopEnd[b] - static_cast<int>(b));
+    });
+
+    bool hoistedAny = false;
+    for (size_t hdr : loops) {
+      const size_t bodyBegin = hdr + 1;
+      const size_t bodyEnd = static_cast<size_t>(vloopEnd[hdr]);
+      if (bodyEnd <= bodyBegin + 1) continue;
+      bool hasNestedCtrl = false;
+      for (size_t k = bodyBegin; k < bodyEnd; ++k) {
+        if (eff[k].isCtrl || isTarget[k]) { hasNestedCtrl = true; break; }
+      }
+      if (hasNestedCtrl) continue;
+
+      uint32_t loopWriteMask = 0;
+      std::array<int, 32> loopWriteCnt{};
+      for (size_t k = bodyBegin; k < bodyEnd; ++k) {
+        uint32_t w = eff[k].sWrite;
+        loopWriteMask |= w;
+        while (w) {
+          int r = __builtin_ctz(w);
+          w &= w - 1;
+          ++loopWriteCnt[r];
+        }
+      }
+      uint32_t outsideMask = eff[hdr].sRead;
+      uint32_t afterLoopRead = 0;
+      uint32_t allUsedMask = eff[hdr].sRead | loopWriteMask;
+      for (size_t k = 0; k < n; ++k) {
+        allUsedMask |= eff[k].sRead | eff[k].sWrite;
+        if (k < bodyBegin || k >= bodyEnd) outsideMask |= eff[k].sRead | eff[k].sWrite;
+        if (k >= bodyEnd) afterLoopRead |= eff[k].sRead;
+      }
+
+      // Find first hoistable pure scalar instruction in [bodyBegin, bodyEnd).
+      for (size_t k = bodyBegin; k < bodyEnd; ++k) {
+        if (!eff[k].pureScalarDef || insns[k].opcode == "SMOVK") continue;
+        if ((eff[k].sRead & loopWriteMask) != 0) continue;
+        int sd = static_cast<int>(insns[k].operands[0]);
+        if (sd < 0 || sd >= 32) continue;
+        if (loopWriteCnt[sd] != 1) continue;
+        // Must not be read before its def inside the loop (loop-carried).
+        bool readBeforeDef = false;
+        for (size_t j = bodyBegin; j < k; ++j) {
+          if ((eff[j].sRead >> sd) & 1u) { readBeforeDef = true; break; }
+        }
+        if (readBeforeDef) continue;
+        if ((eff[hdr].sRead >> sd) & 1u) continue;
+
+        int targetReg = sd;
+        bool needRename = ((outsideMask >> sd) & 1u) != 0;
+        if (needRename) {
+          if ((afterLoopRead >> sd) & 1u) continue;
+          int fresh = -1;
+          for (int r = 0; r < 32; ++r) {
+            if (!((allUsedMask >> r) & 1u)) { fresh = r; break; }
+          }
+          if (fresh < 0) continue;
+          targetReg = fresh;
+        }
+
+        // Perform hoist: move insns[k] to right before `hdr` (with optional rename).
+        Decoded hoistedOp = insns[k];
+        if (targetReg != sd) {
+          hoistedOp.operands[0] = targetReg;
+          for (size_t j = k + 1; j < bodyEnd; ++j) {
+            rewriteVfScalarRead(insns[j], sd, targetReg);
+          }
+        }
+
+        // Build new instruction stream with `hoistedOp` inserted at `hdr`,
+        // and `insns[k]` removed. Any branch targeting `hdr` now targets
+        // `hoistedOp` (same index `hdr`).
+        std::vector<int> oldToNew(n + 1, 0);
+        for (size_t i = 0; i <= n; ++i) {
+          if (i < hdr) oldToNew[i] = static_cast<int>(i);
+          else if (i == hdr) oldToNew[i] = static_cast<int>(hdr); // branch to hdr lands on hoistedOp!
+          else if (i <= k) oldToNew[i] = static_cast<int>(i) + 1;
+          else oldToNew[i] = static_cast<int>(i);
+        }
+        std::vector<Decoded> newInsns;
+        newInsns.reserve(n);
+        for (size_t i = 0; i < hdr; ++i) newInsns.push_back(insns[i]);
+        newInsns.push_back(hoistedOp);
+        for (size_t i = hdr; i < n; ++i) {
+          if (i == k) continue;
+          newInsns.push_back(insns[i]);
+        }
+
+        // Re-patch all branches and VLOOPV2 lengths.
+        std::vector<uint8_t> rebuilt;
+        rebuilt.reserve(n * 4);
+        bool ok = true;
+        for (size_t newIdx = 0; newIdx < newInsns.size(); ++newIdx) {
+          Decoded op = newInsns[newIdx];
+          size_t origIdx = (newIdx < hdr) ? newIdx
+                         : (newIdx == hdr) ? k
+                         : (newIdx <= k) ? (newIdx - 1)
+                         : newIdx;
+          if (op.opcode == "SJUMPI") {
+            int tgt = branchTarget[origIdx];
+            int64_t delta = static_cast<int64_t>(oldToNew[tgt]) - static_cast<int64_t>(newIdx);
+            if (delta < -32768 || delta > 32767) { ok = false; break; }
+            op.operands[0] = delta;
+          } else if (op.opcode.rfind("SCBZI_", 0) == 0) {
+            int tgt = branchTarget[origIdx];
+            int64_t delta = static_cast<int64_t>(oldToNew[tgt]) - static_cast<int64_t>(newIdx);
+            if (delta < -512 || delta > 511) { ok = false; break; }
+            op.operands[1] = delta;
+          } else if (op.opcode == "VLOOPV2") {
+            int end = vloopEnd[origIdx];
+            int64_t newLen = static_cast<int64_t>(oldToNew[end]) - static_cast<int64_t>(newIdx + 1);
+            if (newLen < 1 || newLen > 8191) { ok = false; break; }
+            op.operands[1] = newLen;
+          }
+          auto bytes = encode(op.opcode, op.operands);
+          if (bytes.size() != 4) { ok = false; break; }
+          rebuilt.insert(rebuilt.end(), bytes.begin(), bytes.end());
+        }
+        if (ok) {
+          code = std::move(rebuilt);
+          hoistedAny = true;
+          break;
+        }
+      }
+      if (hoistedAny) break;
+    }
+    if (!hoistedAny) break;
+  }
+}
+
+}  // namespace
+
+std::pair<std::vector<uint8_t>, std::vector<VFWord>>
+lowerVectorCFG(const llvm::Function& fn, const std::vector<VFWord>& args,
+               const llvm::CallInst* call, VFOptions options) {
+  if (options.optVfCfg && fn.getParent()) {
+    bool hasConstNonPtrArg = false;
+    if (call) {
+      for (const auto& arg : fn.args()) {
+        unsigned idx = arg.getArgNo();
+        if (idx < call->arg_size() && !arg.getType()->isPointerTy() && !arg.use_empty()) {
+          if (auto* c = llvm::dyn_cast<llvm::Constant>(call->getArgOperand(idx));
+              c && c->getType() == arg.getType()) {
+            hasConstNonPtrArg = true;
+            break;
+          }
+        }
+      }
+    }
+    // Selective cost-model small-loop unroller for VF single-block loops:
+    //  - Inner loops (preBB != entry): tc in 2..8, bb.size() <= 16 (flattens nested VLOOPV2).
+    //  - General/top-level pure compute loops: tc in 2..4, non-phi body <= 30, tc*body <= 112,
+    //    zero BAR/sync calls (exposes cross-iteration VLDI/compute/VSTI scheduling and
+    //    constant-offset addressing under -fno-unroll-loops without ICache bloat).
+    struct SmallLoopMatch {
+      llvm::BasicBlock* loopBB = nullptr;
+      llvm::BasicBlock* preBB = nullptr;
+      llvm::BasicBlock* exitBB = nullptr;
+      llvm::PHINode* ivPhi = nullptr;
+      llvm::Instruction* ivNext = nullptr;
+      int64_t initVal = 0;
+      int64_t stepVal = 0;
+      unsigned tc = 0;
+    };
+    auto findSmallPureLoop = [](llvm::Function& f) -> SmallLoopMatch {
+      for (auto& bb : f) {
+        if (&bb == &f.getEntryBlock()) continue;
+        auto* br = llvm::dyn_cast<llvm::BranchInst>(bb.getTerminator());
+        if (!br || !br->isConditional()) continue;
+        llvm::BasicBlock* exitBB = nullptr;
+        bool backOnTrue = false;
+        if (br->getSuccessor(0) == &bb && br->getSuccessor(1) != &bb) {
+          exitBB = br->getSuccessor(1); backOnTrue = true;
+        } else if (br->getSuccessor(1) == &bb && br->getSuccessor(0) != &bb) {
+          exitBB = br->getSuccessor(0); backOnTrue = false;
+        } else continue;
+        llvm::BasicBlock* preBB = nullptr;
+        unsigned predCnt = 0;
+        for (auto* p : llvm::predecessors(&bb)) {
+          ++predCnt;
+          if (p != &bb) preBB = p;
+        }
+        if (predCnt != 2 || !preBB) continue;
+        auto* preBr = llvm::dyn_cast<llvm::BranchInst>(preBB->getTerminator());
+        if (!preBr || preBr->isConditional() || preBr->getSuccessor(0) != &bb) continue;
+        if (exitBB->getSinglePredecessor() != &bb) continue;
+        auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+        if (!cmp || cmp->getParent() != &bb) continue;
+        bool hasSyncOrBar = false;
+        unsigned nonPhiBody = 0;
+        for (auto& inst : bb) {
+          if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator() || &inst == cmp) continue;
+          ++nonPhiBody;
+          if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst); ci && ci->getCalledFunction()) {
+            auto nm = ci->getCalledFunction()->getName();
+            if (nm.contains("bar") || nm.contains("BAR") || nm.contains("FLAG") ||
+                nm.contains("SYNC") || nm.contains("CROSS")) {
+              hasSyncOrBar = true;
+              break;
+            }
+          }
+        }
+        if (hasSyncOrBar || nonPhiBody == 0) continue;
+        bool isInner = (preBB != &f.getEntryBlock());
+        for (auto& phi : bb.phis()) {
+          if (!phi.getType()->isIntegerTy() || phi.getNumIncomingValues() != 2) continue;
+          auto* initC = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValueForBlock(preBB));
+          if (!initC || initC->getBitWidth() > 64) continue;
+          auto* add = llvm::dyn_cast<llvm::BinaryOperator>(phi.getIncomingValueForBlock(&bb));
+          if (!add || add->getParent() != &bb || add->getOpcode() != llvm::Instruction::Add) continue;
+          llvm::Value* a0 = add->getOperand(0);
+          llvm::Value* a1 = add->getOperand(1);
+          llvm::ConstantInt* stepC = nullptr;
+          if (a0 == &phi) stepC = llvm::dyn_cast<llvm::ConstantInt>(a1);
+          else if (a1 == &phi) stepC = llvm::dyn_cast<llvm::ConstantInt>(a0);
+          if (!stepC || stepC->getSExtValue() <= 0) continue;
+          llvm::Value* lhs = cmp->getOperand(0);
+          llvm::Value* rhs = cmp->getOperand(1);
+          auto pred = cmp->getPredicate();
+          if (rhs == add) { std::swap(lhs, rhs); pred = llvm::ICmpInst::getSwappedPredicate(pred); }
+          if (lhs != add) continue;
+          auto* boundC = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+          if (!boundC) continue;
+          bool okPred = (backOnTrue && (pred == llvm::ICmpInst::ICMP_ULT || pred == llvm::ICmpInst::ICMP_SLT || pred == llvm::ICmpInst::ICMP_NE)) ||
+                        (!backOnTrue && (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_UGE || pred == llvm::ICmpInst::ICMP_SGE));
+          if (!okPred) continue;
+          int64_t iv0 = initC->getSExtValue();
+          int64_t st = stepC->getSExtValue();
+          int64_t bd = boundC->getSExtValue();
+          if (bd <= iv0) continue;
+          if ((bd - iv0) % st != 0 && (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE)) continue;
+          int64_t trips = (bd - iv0 + st - 1) / st;
+          if (trips < 2 || trips > 8) continue;
+          bool allowInner = isInner && bb.size() <= 16;
+          bool allowPureSmall = (trips <= 4 && nonPhiBody <= 12 && static_cast<unsigned>(trips) * nonPhiBody <= 40);
+          if (!allowInner && !allowPureSmall) continue;
+          return {&bb, preBB, exitBB, &phi, add, iv0, st, static_cast<unsigned>(trips)};
+        }
+      }
+      return {};
+    };
+    bool hasTinyInner = findSmallPureLoop(const_cast<llvm::Function&>(fn)).loopBB != nullptr;
+    // Check if `fn` has loop-invariant constant vdups calls outside entry block
+    // that can be hoisted to entry and CSE'd.
+    auto isHoistableConstVdups = [&](const llvm::Instruction& inst, const llvm::BasicBlock& entryBB) -> bool {
+      if (inst.getParent() == &entryBB) return false;
+      auto* c = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (!c || !c->getCalledFunction() || c->arg_size() < 2) return false;
+      auto name = c->getCalledFunction()->getName();
+      if (!name.starts_with("llvm.hivm.vdups.z.")) return false;
+      if (!llvm::isa<llvm::ConstantInt>(c->getArgOperand(0)) &&
+          !llvm::isa<llvm::ConstantFP>(c->getArgOperand(0)))
+        return false;
+      auto* predI = llvm::dyn_cast<llvm::Instruction>(c->getArgOperand(1));
+      if (!predI || predI->getParent() == &entryBB) return true;
+      if (auto* pc = llvm::dyn_cast<llvm::CallInst>(predI); pc && pc->getCalledFunction()) {
+        auto pn = pc->getCalledFunction()->getName();
+        if ((pn == "llvm.hivm.pset.b32" || pn == "llvm.hivm.pset.b16" || pn == "llvm.hivm.pset.b8") &&
+            llvm::isa<llvm::ConstantInt>(pc->getArgOperand(0)))
+          return true;
+      }
+      return false;
+    };
+    bool hasHoistableVdups = false;
+    bool hasHoistableLoopScalar = false;
+    auto isPureHoistableScalar = [](const llvm::Instruction& inst, const llvm::BasicBlock* loopBB) -> bool {
+      if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) return false;
+      bool okOp = false;
+      if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+        if (bin->getType()->isIntegerTy() && bin->getType()->getIntegerBitWidth() <= 64) {
+          switch (bin->getOpcode()) {
+            case llvm::Instruction::Add:
+            case llvm::Instruction::Sub:
+            case llvm::Instruction::Mul:
+            case llvm::Instruction::Shl:
+            case llvm::Instruction::LShr:
+            case llvm::Instruction::AShr:
+            case llvm::Instruction::And:
+            case llvm::Instruction::Or:
+            case llvm::Instruction::Xor:
+              okOp = true;
+              break;
+            default: break;
+          }
+        }
+      } else if (llvm::isa<llvm::ZExtInst>(inst) || llvm::isa<llvm::SExtInst>(inst) ||
+                 llvm::isa<llvm::TruncInst>(inst)) {
+        okOp = inst.getType()->isIntegerTy() && inst.getOperand(0)->getType()->isIntegerTy();
+      } else if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+        okOp = cmp->getOperand(0)->getType()->isIntegerTy();
+      } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        okOp = sel->getType()->isIntegerTy() || sel->getType()->isPointerTy();
+      } else if (llvm::isa<llvm::GetElementPtrInst>(inst)) {
+        okOp = true;
+      }
+      if (!okOp) return false;
+      for (const auto& op : inst.operands()) {
+        if (auto* opI = llvm::dyn_cast<llvm::Instruction>(op.get()); opI && opI->getParent() == loopBB)
+          return false;
+      }
+      return true;
+    };
+    if (fn.size() > 1) {
+      const auto& entryBB = fn.getEntryBlock();
+      for (const auto& bb : fn) {
+        if (&bb == &entryBB) continue;
+        for (const auto& inst : bb) {
+          if (isHoistableConstVdups(inst, entryBB)) { hasHoistableVdups = true; break; }
+        }
+        // Check single-block loop for loop-invariant pure scalar ops.
+        const llvm::BasicBlock* preBB = nullptr;
+        unsigned predCnt = 0;
+        bool hasSelfPred = false;
+        for (const auto* p : llvm::predecessors(&bb)) {
+          ++predCnt;
+          if (p == &bb) hasSelfPred = true;
+          else preBB = p;
+        }
+        if (hasSelfPred && predCnt == 2 && preBB) {
+          for (const auto& inst : bb) {
+            if (isPureHoistableScalar(inst, &bb)) { hasHoistableLoopScalar = true; break; }
+          }
+        }
+        if (hasHoistableVdups && hasHoistableLoopScalar) break;
+      }
+    }
+    if (hasConstNonPtrArg || hasTinyInner || hasHoistableVdups || hasHoistableLoopScalar) {
+      llvm::ValueToValueMapTy vmap;
+      llvm::Function* clone = llvm::CloneFunction(const_cast<llvm::Function*>(&fn), vmap);
+      struct EraseGuard {
+        llvm::Function* f;
+        ~EraseGuard() { if (f) f->eraseFromParent(); }
+      } guard{clone};
+      if (call) {
+        for (auto& arg : clone->args()) {
+          unsigned idx = arg.getArgNo();
+          if (idx < call->arg_size() && !arg.getType()->isPointerTy()) {
+            if (auto* c = llvm::dyn_cast<llvm::Constant>(call->getArgOperand(idx));
+                c && c->getType() == arg.getType()) {
+              arg.replaceAllUsesWith(c);
+            }
+          }
+        }
+      }
+      // Unroll small constant-trip single-block pure loops into their preheader.
+      for (int uiter = 0; uiter < 8; ++uiter) {
+        auto lm = findSmallPureLoop(*clone);
+        if (!lm.loopBB) break;
+        auto* loopBB = lm.loopBB;
+        auto* preBB = lm.preBB;
+        auto* exitBB = lm.exitBB;
+        auto* ivNext = lm.ivNext;
+        unsigned tc = lm.tc;
+        auto* preTerm = preBB->getTerminator();
+        std::unordered_map<llvm::Value*, llvm::Value*> curVal;
+        for (auto& phi : loopBB->phis()) {
+          curVal[&phi] = phi.getIncomingValueForBlock(preBB);
+        }
+        std::vector<llvm::Instruction*> bodyInsts;
+        for (auto& inst : *loopBB) {
+          if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
+          if (&inst == llvm::cast<llvm::BranchInst>(loopBB->getTerminator())->getCondition()) continue;
+          bodyInsts.push_back(&inst);
+        }
+        for (unsigned iter = 0; iter < tc; ++iter) {
+          std::unordered_map<llvm::Value*, llvm::Value*> iterMap;
+          for (auto& phi : loopBB->phis()) iterMap[&phi] = curVal[&phi];
+          for (auto* orig : bodyInsts) {
+            if (orig == ivNext) {
+              iterMap[orig] = llvm::ConstantInt::get(orig->getType(), lm.initVal + static_cast<int64_t>(iter + 1) * lm.stepVal);
+              continue;
+            }
+            auto* dup = orig->clone();
+            for (unsigned oi = 0; oi < dup->getNumOperands(); ++oi) {
+              if (auto it = iterMap.find(dup->getOperand(oi)); it != iterMap.end())
+                dup->setOperand(oi, it->second);
+            }
+            dup->insertBefore(preTerm->getIterator());
+            iterMap[orig] = dup;
+          }
+          for (auto& phi : loopBB->phis()) {
+            llvm::Value* backV = phi.getIncomingValueForBlock(loopBB);
+            curVal[&phi] = iterMap.count(backV) ? iterMap[backV] : backV;
+          }
+          // After the last iteration, replace external uses of loopBB values.
+          if (iter + 1 == tc) {
+            for (auto& phi : loopBB->phis()) {
+              phi.replaceAllUsesWith(iterMap[&phi]);
+            }
+            for (auto* orig : bodyInsts) {
+              orig->replaceAllUsesWith(iterMap[orig]);
+            }
+          }
+        }
+        // Redirect preBB -> exitBB and erase loopBB.
+        for (auto& phi : exitBB->phis()) {
+          int idx = phi.getBasicBlockIndex(loopBB);
+          if (idx >= 0) phi.setIncomingBlock(idx, preBB);
+        }
+        llvm::cast<llvm::BranchInst>(preTerm)->setSuccessor(0, exitBB);
+        loopBB->dropAllReferences();
+        loopBB->eraseFromParent();
+      }
+      for (int iter = 0; iter < 16; ++iter) {
+        bool changed = false;
+        for (auto& bb : *clone) {
+          for (auto it = bb.begin(); it != bb.end(); ) {
+            llvm::Instruction& inst = *it++;
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+              if (phi->getNumIncomingValues() == 1) {
+                phi->replaceAllUsesWith(phi->getIncomingValue(0));
+                phi->eraseFromParent();
+                changed = true;
+              }
+            } else if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+              auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0));
+              auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+              if (c0 && c1) {
+                bool res = llvm::ICmpInst::compare(c0->getValue(), c1->getValue(), cmp->getPredicate());
+                cmp->replaceAllUsesWith(llvm::ConstantInt::getBool(clone->getContext(), res));
+                cmp->eraseFromParent();
+                changed = true;
+              }
+            } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+              if (auto* cond = llvm::dyn_cast<llvm::ConstantInt>(sel->getCondition())) {
+                sel->replaceAllUsesWith(cond->isOne() ? sel->getTrueValue() : sel->getFalseValue());
+                sel->eraseFromParent();
+                changed = true;
+              }
+            } else if (auto* uo = llvm::dyn_cast<llvm::UnaryOperator>(&inst)) {
+              if (uo->getOpcode() == llvm::Instruction::FNeg && uo->getType()->isFloatTy()) {
+                if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(uo->getOperand(0))) {
+                  llvm::APFloat res = cf->getValueAPF();
+                  res.changeSign();
+                  uo->replaceAllUsesWith(llvm::ConstantFP::get(uo->getType(), res));
+                  uo->eraseFromParent();
+                  changed = true;
+                }
+              }
+            } else if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+              auto* cf0 = llvm::dyn_cast<llvm::ConstantFP>(bin->getOperand(0));
+              auto* cf1 = llvm::dyn_cast<llvm::ConstantFP>(bin->getOperand(1));
+              if (cf0 && cf1 && bin->getType()->isFloatTy()) {
+                llvm::APFloat res = cf0->getValueAPF();
+                bool ok = true;
+                switch (bin->getOpcode()) {
+                  case llvm::Instruction::FAdd: res.add(cf1->getValueAPF(), llvm::APFloat::rmNearestTiesToEven); break;
+                  case llvm::Instruction::FSub: res.subtract(cf1->getValueAPF(), llvm::APFloat::rmNearestTiesToEven); break;
+                  case llvm::Instruction::FMul: res.multiply(cf1->getValueAPF(), llvm::APFloat::rmNearestTiesToEven); break;
+                  case llvm::Instruction::FDiv: res.divide(cf1->getValueAPF(), llvm::APFloat::rmNearestTiesToEven); break;
+                  default: ok = false; break;
+                }
+                if (ok) {
+                  bin->replaceAllUsesWith(llvm::ConstantFP::get(bin->getType(), res));
+                  bin->eraseFromParent();
+                  changed = true;
+                  continue;
+                }
+              }
+              auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(0));
+              auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+              if (c0 && c1) {
+                llvm::Constant* folded = nullptr;
+                const auto& a = c0->getValue();
+                const auto& b = c1->getValue();
+                switch (bin->getOpcode()) {
+                  case llvm::Instruction::Add: folded = llvm::ConstantInt::get(bin->getType(), a + b); break;
+                  case llvm::Instruction::Sub: folded = llvm::ConstantInt::get(bin->getType(), a - b); break;
+                  case llvm::Instruction::Mul: folded = llvm::ConstantInt::get(bin->getType(), a * b); break;
+                  case llvm::Instruction::And: folded = llvm::ConstantInt::get(bin->getType(), a & b); break;
+                  case llvm::Instruction::Or:  folded = llvm::ConstantInt::get(bin->getType(), a | b); break;
+                  case llvm::Instruction::Xor: folded = llvm::ConstantInt::get(bin->getType(), a ^ b); break;
+                  case llvm::Instruction::Shl:
+                    if (b.ult(a.getBitWidth())) folded = llvm::ConstantInt::get(bin->getType(), a.shl(b));
+                    break;
+                  case llvm::Instruction::LShr:
+                    if (b.ult(a.getBitWidth())) folded = llvm::ConstantInt::get(bin->getType(), a.lshr(b));
+                    break;
+                  case llvm::Instruction::AShr:
+                    if (b.ult(a.getBitWidth())) folded = llvm::ConstantInt::get(bin->getType(), a.ashr(b));
+                    break;
+                  case llvm::Instruction::UDiv:
+                    if (!b.isZero()) folded = llvm::ConstantInt::get(bin->getType(), a.udiv(b));
+                    break;
+                  case llvm::Instruction::URem:
+                    if (!b.isZero()) folded = llvm::ConstantInt::get(bin->getType(), a.urem(b));
+                    break;
+                  default: break;
+                }
+                if (folded) {
+                  bin->replaceAllUsesWith(folded);
+                  bin->eraseFromParent();
+                  changed = true;
+                }
+              } else if (c0 || c1) {
+                // Algebraic identities & commutative constant canonicalization (const on RHS).
+                auto opc = bin->getOpcode();
+                bool isComm = (opc == llvm::Instruction::Add || opc == llvm::Instruction::Mul ||
+                               opc == llvm::Instruction::And || opc == llvm::Instruction::Or ||
+                               opc == llvm::Instruction::Xor);
+                if (c0 && !c1 && isComm) {
+                  bin->swapOperands();
+                  std::swap(c0, c1);
+                  changed = true;
+                }
+                if (c1) {
+                  llvm::Value* repl = nullptr;
+                  if (opc == llvm::Instruction::Mul) {
+                    if (c1->isOne()) repl = bin->getOperand(0);
+                    else if (c1->isZero()) repl = llvm::ConstantInt::get(bin->getType(), 0);
+                  } else if (opc == llvm::Instruction::Add || opc == llvm::Instruction::Sub ||
+                             opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor ||
+                             opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr ||
+                             opc == llvm::Instruction::AShr) {
+                    if (c1->isZero()) repl = bin->getOperand(0);
+                  } else if (opc == llvm::Instruction::And) {
+                    if (c1->isZero()) repl = llvm::ConstantInt::get(bin->getType(), 0);
+                    else if (c1->isAllOnesValue()) repl = bin->getOperand(0);
+                  }
+                  if (repl) {
+                    bin->replaceAllUsesWith(repl);
+                    bin->eraseFromParent();
+                    changed = true;
+                  }
+                }
+              }
+            } else if (auto* cast = llvm::dyn_cast<llvm::CastInst>(&inst)) {
+              if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(cast->getOperand(0));
+                  c0 && cast->getType()->isIntegerTy()) {
+                unsigned dstBits = cast->getType()->getIntegerBitWidth();
+                llvm::Constant* folded = nullptr;
+                if (llvm::isa<llvm::ZExtInst>(cast))
+                  folded = llvm::ConstantInt::get(cast->getType(), c0->getValue().zext(dstBits));
+                else if (llvm::isa<llvm::SExtInst>(cast))
+                  folded = llvm::ConstantInt::get(cast->getType(), c0->getValue().sext(dstBits));
+                else if (llvm::isa<llvm::TruncInst>(cast))
+                  folded = llvm::ConstantInt::get(cast->getType(), c0->getValue().trunc(dstBits));
+                if (folded) {
+                  cast->replaceAllUsesWith(folded);
+                  cast->eraseFromParent();
+                  changed = true;
+                }
+              }
+            }
+          }
+          if (llvm::ConstantFoldTerminator(&bb)) changed = true;
+        }
+        if (llvm::EliminateUnreachableBlocks(*clone)) changed = true;
+        for (auto it = std::next(clone->begin()); it != clone->end(); ) {
+          llvm::BasicBlock& bb = *it++;
+          if (llvm::MergeBlockIntoPredecessor(&bb)) changed = true;
+        }
+        if (!changed) break;
+      }
+      // Hoist loop-invariant pure scalar instructions out of single-block loops
+      // into their unique outside predecessor (preheader). This exposes invariant
+      // offsets for VLOOPV2 post-increment VLDI/VSTI promotion and eliminates
+      // redundant scalar stride arithmetic inside hot vector loops.
+      if (clone->size() > 1) {
+        for (int licmPass = 0; licmPass < 4; ++licmPass) {
+          bool hoisted = false;
+          for (auto& bb : *clone) {
+            if (&bb == &clone->getEntryBlock()) continue;
+            llvm::BasicBlock* preBB = nullptr;
+            unsigned predCnt = 0;
+            bool hasSelfPred = false;
+            for (auto* p : llvm::predecessors(&bb)) {
+              ++predCnt;
+              if (p == &bb) hasSelfPred = true;
+              else preBB = p;
+            }
+            if (!hasSelfPred || predCnt != 2 || !preBB) continue;
+            unsigned hoistedInLoop = 0;
+            bool progress = true;
+            while (progress && hoistedInLoop < 16) {
+              progress = false;
+              for (auto it = bb.begin(); it != bb.end(); ) {
+                llvm::Instruction& inst = *it++;
+                if (isPureHoistableScalar(inst, &bb)) {
+                  inst.moveBefore(preBB->getTerminator()->getIterator());
+                  ++hoistedInLoop;
+                  progress = true;
+                  hoisted = true;
+                  if (hoistedInLoop >= 16) break;
+                }
+              }
+            }
+          }
+          if (!hoisted) break;
+        }
+      }
+      // Hoist and CSE loop-invariant constant vdups.z.* calls into entry block
+      // (capped at 4 distinct constants so we don't increase vector reg pressure).
+      if (clone->size() > 1) {
+        auto& entryBB = clone->getEntryBlock();
+        struct VdupsKey {
+          std::string op;
+          uint32_t bits;
+          const llvm::Value* pred;
+          bool operator==(const VdupsKey& o) const {
+            return op == o.op && bits == o.bits && pred == o.pred;
+          }
+        };
+        std::vector<std::pair<VdupsKey, llvm::CallInst*>> hoisted;
+        std::vector<llvm::CallInst*> toHoist;
+        for (auto& bb : *clone) {
+          if (&bb == &entryBB) continue;
+          for (auto& inst : bb) {
+            if (isHoistableConstVdups(inst, entryBB))
+              toHoist.push_back(llvm::cast<llvm::CallInst>(&inst));
+          }
+        }
+        for (auto* c : toHoist) {
+          uint32_t bits = 0;
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(c->getArgOperand(0)))
+            bits = static_cast<uint32_t>(ci->getZExtValue());
+          else if (auto* cf = llvm::dyn_cast<llvm::ConstantFP>(c->getArgOperand(0)))
+            bits = static_cast<uint32_t>(cf->getValueAPF().bitcastToAPInt().getZExtValue());
+          VdupsKey key{c->getCalledFunction()->getName().str(), bits, c->getArgOperand(1)};
+          llvm::CallInst* existing = nullptr;
+          for (auto& [k, inst] : hoisted) {
+            if (k == key) { existing = inst; break; }
+          }
+          if (existing) {
+            c->replaceAllUsesWith(existing);
+            c->eraseFromParent();
+          } else if (hoisted.size() < 4) {
+            if (auto* predI = llvm::dyn_cast<llvm::Instruction>(c->getArgOperand(1));
+                predI && predI->getParent() != &entryBB) {
+              predI->moveBefore(entryBB.getTerminator()->getIterator());
+            }
+            c->moveBefore(entryBB.getTerminator()->getIterator());
+            hoisted.push_back({std::move(key), c});
+          }
+        }
+      }
+      return CFGVectorSelector(*clone, args, call, options).run();
+    }
+  }
+  return CFGVectorSelector(fn, args, call, options).run();
 }
 
 }  // namespace a5

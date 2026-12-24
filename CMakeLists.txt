@@ -17,7 +17,7 @@ else()
   find_package(LLVM REQUIRED CONFIG)
 endif()
 message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION}")
-add_library(a5-backend STATIC native/DynamicCopy.cpp native/Cube.cpp native/StaticPath.cpp native/Normalize.cpp native/Wrapper.cpp native/Machine.cpp native/Schedule.cpp native/VectorSchedule.cpp native/Isa.cpp native/Elf.cpp native/Vector.cpp native/VectorSSA.cpp)
+add_library(a5-backend STATIC native/DynamicCopy.cpp native/Cube.cpp native/StaticPath.cpp native/Normalize.cpp native/Wrapper.cpp native/Machine.cpp native/BlockLayout.cpp native/PipeBarrierOpt.cpp native/Schedule.cpp native/VectorSchedule.cpp native/Isa.cpp native/Elf.cpp native/Vector.cpp native/VectorSSA.cpp)
 target_compile_features(a5-backend PUBLIC cxx_std_17)
 target_include_directories(a5-backend SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
 if(A5_LLVM_CONFIG)
@@ -54,6 +54,15 @@ if(BUILD_TESTING)
   add_executable(machine-test tests/native/MachineTest.cpp)
   target_link_libraries(machine-test PRIVATE a5-backend)
   add_test(NAME machine COMMAND machine-test)
+  add_executable(block-layout-test tests/native/BlockLayoutTest.cpp)
+  target_link_libraries(block-layout-test PRIVATE a5-backend)
+  add_test(NAME block-layout COMMAND block-layout-test)
+  add_executable(pipe-barrier-opt-test tests/native/PipeBarrierOptTest.cpp)
+  target_link_libraries(pipe-barrier-opt-test PRIVATE a5-backend)
+  add_test(NAME pipe-barrier-opt COMMAND pipe-barrier-opt-test)
+  add_executable(schedule-test tests/native/ScheduleTest.cpp)
+  target_link_libraries(schedule-test PRIVATE a5-backend)
+  add_test(NAME schedule COMMAND schedule-test)
   add_executable(vector-ssa-test tests/native/VectorSSATest.cpp)
   target_link_libraries(vector-ssa-test PRIVATE a5-backend)
   add_test(NAME vector-ssa COMMAND vector-ssa-test)
@@ -118,7 +127,28 @@ if(BUILD_TESTING)
            ${CMAKE_SOURCE_DIR}/tests/native/test_static_path.py $<TARGET_FILE:acc-a5-native>)
   add_test(NAME constants COMMAND ${Python3_EXECUTABLE} -B
            ${CMAKE_SOURCE_DIR}/tests/native/test_constants.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME ascendc-prologue COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_ascendc_prologue.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME ascendc-vector COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_ascendc_vector.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME m2-scalar COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_m2_scalar.py $<TARGET_FILE:acc-a5-native>)
   add_test(NAME tile-mask COMMAND ${Python3_EXECUTABLE} -B
            ${CMAKE_SOURCE_DIR}/tests/native/test_tile_mask.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME ascendc-cube COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_ascendc_cube.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME w3-scalar COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_w3_scalar.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME ascendc-vf-loops COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_ascendc_vf_loops.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME ascendc-mixed COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_ascendc_mixed.py $<TARGET_FILE:acc-a5-native>)
+  add_executable(isa-validate-test tests/native/IsaValidateTest.cpp)
+  target_link_libraries(isa-validate-test PRIVATE a5-backend)
+  add_test(NAME isa-validate COMMAND isa-validate-test)
+  add_test(NAME isa-lowering COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_isa_lowering.py $<TARGET_FILE:acc-a5-native>)
+  add_test(NAME opt-passes COMMAND ${Python3_EXECUTABLE} -B
+           ${CMAKE_SOURCE_DIR}/tests/native/test_opt_passes.py $<TARGET_FILE:acc-a5-native>)
 endif()
 install(TARGETS acc-a5-native RUNTIME DESTINATION bin)

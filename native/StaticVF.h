@@ -10,12 +10,25 @@
 namespace a5 {
 // Trace only provably constant VF control flow. Keep all vector operations
 // in source order and leave the original function intact for other callers.
-inline std::unique_ptr<llvm::Function> flattenVF(const llvm::Function& fn) {
+inline std::unique_ptr<llvm::Function> flattenVF(const llvm::Function& fn,
+                                                 const llvm::CallInst* call = nullptr,
+                                                 unsigned budget = 65536) {
   using namespace llvm;
   auto flat = std::unique_ptr<Function>(Function::Create(fn.getFunctionType(),Function::InternalLinkage));
   auto* out = BasicBlock::Create(fn.getContext(),"entry",flat.get());
   DenseMap<const Value*,Value*> map;
-  for (const auto& arg : fn.args()) map[&arg] = flat->getArg(arg.getArgNo());
+  for (const auto& arg : fn.args()) {
+    unsigned idx = arg.getArgNo();
+    if (call && idx < call->arg_size() && !arg.getType()->isPointerTy()) {
+      if (auto* c = dyn_cast<Constant>(call->getArgOperand(idx))) {
+        if (c->getType() == arg.getType()) {
+          map[&arg] = c;
+          continue;
+        }
+      }
+    }
+    map[&arg] = flat->getArg(idx);
+  }
   auto resolve = [&](const Value* v) -> Value* {
     if (isa<Constant>(v)) return const_cast<Value*>(v);
     auto* r = map.lookup(v);
@@ -35,7 +48,6 @@ inline std::unique_ptr<llvm::Function> flattenVF(const llvm::Function& fn) {
   // Count the entire trace, including loop tests and folded GEP indices.
   // A 24 x 2048 half tile can visit over 40K IR instructions even though
   // its final post-increment VF loop contains fewer than 100 operations.
-  unsigned budget = 65536;
   while (bb && bb->size() <= budget && !bb->empty()) {
     budget -= bb->size();
     SmallVector<std::pair<const PHINode*,Value*>,8> phis;

@@ -23,6 +23,19 @@ build/cmake/acc-a5-native -O2 --no-vf-stride-fold input.ll -o plain.elf
 | `--forward-vf-reloads` | 关 | 向量寄存器保留完整 FP32 写回值，消除同址重载 |
 | `--reuse-mac` | 关 | 允许乘加复用累加寄存器 |
 | `--reuse-cube-descriptors` | 关 | 允许复用 Cube 描述符 |
+| `--opt-regalloc` | 关 | 开启改进的标量寄存器着色与溢出优化 |
+| `--opt-regalloc-split` | 关 | CFG 栈槽着色复用与热栈槽低偏移排序，消除 `>2047` 三指令长偏移溢出 |
+| `--opt-pipe-sched` | 关 | 950DT 多流水线延迟建模调度（提升访存 MLP、缩短 load-to-use 停顿并外提 `WAIT_FLAG`/`BAR`） |
+| `--opt-scalar-postra` | 关 | 寄存器分配后标量指令清理与局部优化 |
+| `--opt-const-reuse` | 关 | 标量常量复用与循环不变量常量外提 |
+| `--pipe-aware-bar` | 关 | 流水线感知屏障优化与相邻 `BAR.ALL` 合并 |
+| `--opt-bar-downgrade` | 关 | 数据流驱动 `BAR.ALL` 消除与单流水线降级（`PipeBarrierOpt`） |
+| `--opt-hot-cold-layout` | 关 | 热/冷基本块重排与中小算子 64B 热循环首部对齐（`BlockLayout`） |
+| `--opt-unroll-cube-loops` | 关 | ICache 预算内固定短 Cube K-Loop 展开与 Ping-Pong 常量事件化 |
+| `--schedule-vf-blocks` | 关 | 开启 VF 基本块内指令调度（含标量分支安全保护） |
+| `--fold-vf-mem-offsets` | 关 | 折叠 VF 内向量访存地址偏移 |
+| `--opt-vf-cfg` | 关 | 紧凑 CFG 模式 VF 降级（避免多分支 VF 过度展平膨胀） |
+| `--vf-flatten-limit <N>` | 关 | 限制 VF 分支展平的最大基本块/指令阈值 |
 
 除步长折叠外，其余选项要求 O2 二进制输出。显式开关仅控制是否尝试变换，保留全部地址、依赖和寄存器约束。关闭步长折叠可能增加 PB 槽位需求，例如 41 行、128 字节步长的构造样本会超过 7 槽限制。调用方应排除编译失败或数值不一致的候选，在相同输入上交错测量剩余版本。缓存键应包含完整选项、目标、编译器版本和输入摘要。
 

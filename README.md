@@ -10,18 +10,18 @@
 
 ## 架构概览
 
-- **前端输入**：通过 LLVM IRReader 解析内联后的 `.ll`（单核 AIV/AIC 或 `--mixed aic.ll aiv.ll` 混合核）。
-- **中后端管线（`native/`）**：自研主核 MIR、寄存器分配、局部指令调度、Cube 展开与描述符优化、向量 SSA 与 `VLOOPV2` 循环折叠/调度、SIMT 标量化、A5 指令编码与 ELF64 直接发射。
-- **详细文档**：构建选项与编译器开关见 [docs/native.md](docs/native.md)，指令编码覆盖说明见 [docs/isa.md](docs/isa.md)。
+- **前端输入**：通过 LLVM IRReader 解析内联后的 `.ll` / `.bc`（单核 AIV/AIC 或 `--mixed aic.ll aiv.ll` 混合核，支持 `ccec -flto` 导出的全量 AscendC 大融合算子）。
+- **中后端管线（`native/`）**：自研主核 MIR、快速位图活跃分析与图着色/栈槽复用寄存器分配（`Machine`）、950DT 多流水线局部调度与等待窗口外提（`Schedule`）、数据流驱动屏障降级（`PipeBarrierOpt`）、热/冷基本块重排与 64B 热循环对齐（`BlockLayout`）、Cube/MTE 短循环选择性展开与描述符优化、向量 SSA 与 `VLOOPV2` 循环不变量外提/折叠/调度（`VectorSSA` / `VectorSchedule`）、SIMT 标量化、A5 指令合法域校验、机器码编码与 ELF64 直接发射。
+- **详细文档**：构建选项与全部编译器开关见 [docs/native.md](docs/native.md)，指令编码覆盖说明见 [docs/isa.md](docs/isa.md)。
 
 ## 构建与测试
 
-依赖 CMake 3.20+、C++17 编译器、LLVM 20（开发包）和 Python 3.9+（用于运行 CTest 回归脚本）：
+依赖 CMake 3.20+、C++17 编译器、LLVM 20（开发包）和 Python 3.9+（用于运行 CTest 回归脚本）。**强烈建议使用 `Release` 模式构建**（编译大型融合算子提速 20–30×）：
 
 ```sh
-cmake -S . -B build/cmake
+cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake --parallel
-ctest --test-dir build/cmake --output-on-failure
+ctest --test-dir build/cmake --output-on-failure -j8
 ```
 
 ## 快速开始
@@ -76,20 +76,34 @@ ccec -xcce -O2 -S -emit-llvm --cce-aicore-only --cce-aicore-arch=dav-c310-vec \
 python3 tools/inline.py --compact build/ascendc.ll build/ascendc.inlined.ll
 build/cmake/acc-a5-native -O2 build/ascendc.inlined.ll -o build/ascendc.elf
 
-# 混合核 AscendC（分别导出 AIC 与 AIV 两侧 IR）
-ccec -xcce -O2 -S -emit-llvm --cce-aicore-only --cce-aicore-arch=dav-c310-cube \
+# 混合核 AscendC（分别导出 AIC 与 AIV 两侧 IR；大融合算子建议加 -fno-unroll-loops 控制 ICache）
+ccec -xcce -O2 -fno-unroll-loops -S -emit-llvm --cce-aicore-only --cce-aicore-arch=dav-c310-cube \
     -I"$ASCEND_HOME_PATH/include" -I"$ASCEND_HOME_PATH/tikcpp/tikcfw" \
     kernel.cpp -o build/ascendc_aic.ll
-ccec -xcce -O2 -S -emit-llvm --cce-aicore-only --cce-aicore-arch=dav-c310-vec \
+ccec -xcce -O2 -fno-unroll-loops -S -emit-llvm --cce-aicore-only --cce-aicore-arch=dav-c310-vec \
     -I"$ASCEND_HOME_PATH/include" -I"$ASCEND_HOME_PATH/tikcpp/tikcfw" \
     kernel.cpp -o build/ascendc_aiv.ll
 python3 tools/inline.py --compact build/ascendc_aic.ll build/ascendc_aic.inlined.ll
 python3 tools/inline.py --compact build/ascendc_aiv.ll build/ascendc_aiv.inlined.ll
 build/cmake/acc-a5-native -O2 --mixed \
+    --opt-regalloc --opt-pipe-sched --opt-bar-downgrade --opt-vf-cfg --vf-flatten-limit 64 \
     build/ascendc_aic.inlined.ll build/ascendc_aiv.inlined.ll -o build/ascendc_mix.elf
 ```
 
-> 注：支持的 LLVM IR / HIVM 内建子集见 [docs/native.md](docs/native.md) 与 [docs/isa.md](docs/isa.md)。
+### 4. 常用 `-O2` 性能调优选项（按算子特性按需开关）
+
+所有可能存在 ICache / 寄存器压力跷跷板效应的优化均提供独立 CLI 开关（完整说明见 [docs/native.md](docs/native.md)）：
+
+| 选项 | 适用场景与作用 |
+|---|---|
+| `--opt-regalloc` / `--opt-regalloc-split` | 寄存器分配优化与 CFG 栈槽着色复用（消除 `>2047` 长偏移溢出） |
+| `--opt-pipe-sched` / `--opt-scalar-postra` / `--opt-const-reuse` | 950DT 多流水线指令调度（load-to-use 隐藏 + wait 窗口外提）、RA 后标量清理与常量复用 |
+| `--pipe-aware-bar` / `--opt-bar-downgrade` | 流水线感知屏障与数据流驱动 `BAR.ALL` 消除 / 降级 |
+| `--opt-hot-cold-layout` | 热/冷基本块重排与 64B 热循环首部对齐（缩小热循环跨度） |
+| `--opt-unroll-cube-loops` | ICache 预算内固定短 Cube K-Loop 展开与常量 Ping-Pong 事件化（适合中小算子，大巨核建议关闭防 ICache 膨胀） |
+| `--schedule-vf-blocks` / `--fold-vf-mem-offsets` / `--opt-vf-cfg` / `--vf-flatten-limit <N>` | VF 基本块调度、访存偏移折叠、紧凑 CFG 降级与展开上限控制 |
+
+> 注：支持的 LLVM IR / HIVM 内建子集与全部选项见 [docs/native.md](docs/native.md) 与 [docs/isa.md](docs/isa.md)。建议在实机加载前用 `llvm-objdump -d <out.elf> | grep -c '<unknown>'` 确认 `0 <unknown>`。
 
 ## 设备校验
 

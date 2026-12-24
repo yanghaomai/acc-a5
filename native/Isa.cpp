@@ -172,6 +172,12 @@ constexpr Form forms[] = {
   {"CALLR", 0x40440000ULL, 0xfffe0fffULL, 4, Domain::Scalar, 1, 1, {
     {"n", 5, false, 0, {{12, 5}}},
   }},
+  {"CHISTV2", 0x8004005eULL, 0xc00fc3ffULL, 4, Domain::Vector, 4, 4, {
+    {"vd", 5, false, 0, {{25, 5}}},
+    {"vn", 5, false, 0, {{20, 5}}},
+    {"pg", 3, false, 0, {{10, 3}}},
+    {"bin", 1, false, 0, {{13, 1}}},
+  }},
   {"CLZ", 0x02000480ULL, 0xff000fffULL, 4, Domain::Scalar, 2, 3, {
     {"d", 5, false, 0, {{17, 5}}},
     {"n", 5, false, 0, {{12, 5}}},
@@ -4996,6 +5002,36 @@ int64_t unpack(const Field& field, uint64_t word) {
   return static_cast<int64_t>(value);
 }
 
+void validateLegalDomain(const Form& form, const int64_t* vals) {
+  const std::string_view op = form.opcode;
+  if (op == "CMP" || op == "CMPI") {
+    if (vals[2] < 0 || vals[2] > 5) {
+      throw std::invalid_argument(std::string(op) + ": illegal cond=" +
+                                  std::to_string(vals[2]) + " (must be 0..5 on dav-c310)");
+    }
+  } else if (op == "CMPN" || op == "JUMPCMP" || op == "JUMPCMPI" ||
+             op == "JUMPCMP_IO" || op == "JUMPCMPI_IO") {
+    if (vals[3] < 0 || vals[3] > 5) {
+      throw std::invalid_argument(std::string(op) + ": illegal cond=" +
+                                  std::to_string(vals[3]) + " (must be 0..5 on dav-c310)");
+    }
+  } else if (op == "SHRI" || op == "SHR") {
+    if (vals[2] != 0 && vals[2] != 1) {
+      throw std::invalid_argument(std::string(op) + ": illegal type=" +
+                                  std::to_string(vals[2]) + " (must be 0 or 1 on dav-c310)");
+    }
+  } else if (op == "SHLI" || op == "SHL") {
+    if (vals[2] != 3) {
+      throw std::invalid_argument(std::string(op) + ": illegal btype=" +
+                                  std::to_string(vals[2]) + " (must be 3 on dav-c310)");
+    }
+  } else if (op == "MIN" || op == "MAX") {
+    if (vals[3] == 1) {
+      throw std::invalid_argument(std::string(op) + ": illegal type=1 (u64 MIN/MAX unsupported on dav-c310; use CMP+SEL)");
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<uint8_t> encode(const std::string& opcode,
@@ -5006,11 +5042,14 @@ std::vector<uint8_t> encode(const std::string& opcode,
                                 ".." + std::to_string(form.count) + " operands, got " +
                                 std::to_string(operands.size()));
   }
+  int64_t resolved[6] = {};
   uint64_t word = form.bits;
   for (std::size_t i = 0; i < form.count; ++i) {
     const auto& field = form.fields[i];
-    word |= pack(form, field, i < operands.size() ? operands[i] : field.fallback);
+    resolved[i] = i < operands.size() ? operands[i] : field.fallback;
+    word |= pack(form, field, resolved[i]);
   }
+  validateLegalDomain(form, resolved);
   std::vector<uint8_t> bytes(form.size);
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     bytes[i] = static_cast<uint8_t>(word >> (8 * i));

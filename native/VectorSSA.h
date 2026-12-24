@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace llvm {
+class CallInst;
 class Function;
 class Value;
 }
@@ -50,6 +51,11 @@ struct VFOptions {
   bool reuseSelects = false;
   bool reuseBroadcasts = false;
   bool scheduleLoops = false;
+  bool scheduleBlocks = false;
+  bool nestedLoops = false;
+  bool foldMemOffsets = false;
+  bool optVfCfg = false;
+  unsigned flattenLimit = 65536;
 };
 
 // Keep literal and UB slots distinct when sharing code between two buffers.
@@ -61,5 +67,11 @@ lowerVectorSSAMixed(const llvm::Function& fn, const std::vector<VFWord>& args,
 // The result contains unpadded VF code and the ordered PUSH_PB words.
 std::pair<std::vector<uint8_t>, std::vector<uint32_t>>
 lowerVectorSSA(const llvm::Function& fn, const std::vector<uint32_t>& args);
+
+// Lower a multi-block or dynamic-pointer HIVM VF helper. Uses hardware VLOOPV2
+// for innermost counted loops and SCMP/SCBZI/SJUMPI for general control flow.
+std::pair<std::vector<uint8_t>, std::vector<VFWord>>
+lowerVectorCFG(const llvm::Function& fn, const std::vector<VFWord>& args,
+               const llvm::CallInst* call = nullptr, VFOptions options = {});
 
 }  // namespace a5

@@ -3,10 +3,14 @@
 #include "SimtScan.h"
 #include "GuardedInteger.h"
 #include "Cube.h"
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include "CubeUnroll.h"
 #include "Elf.h"
 #include "Machine.h"
+#include "BlockLayout.h"
+#include "PipeBarrierOpt.h"
 #include "Normalize.h"
 #include "StaticPath.h"
 #include "ScalarCopy.h"
@@ -23,6 +27,7 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Intrinsics.h>
@@ -49,9 +54,12 @@ void require(bool ok, const std::string& message) {
 }
 
 std::string abi(Type* t) {
-  if (t->isPointerTy() && t->getPointerAddressSpace() == 1) return "ptr";
+  if (t->isPointerTy() && (t->getPointerAddressSpace() == 1 || t->getPointerAddressSpace() == 0)) return "ptr";
   if (t->isFloatTy()) return "float";
-  if (t->isIntegerTy(8)) return "i8";
+  if (t->isDoubleTy()) return "f64";
+  if (t->isHalfTy() || t->isBFloatTy()) return "f16";
+  if (t->isIntegerTy(1) || t->isIntegerTy(8)) return "i8";
+  if (t->isIntegerTy(16)) return "i16";
   if (t->isIntegerTy(32)) return "i32";
   if (t->isIntegerTy(64)) return "i64";
   throw std::invalid_argument("unsupported kernel parameter type or address space");
@@ -59,10 +67,10 @@ std::string abi(Type* t) {
 
 // LD/ST width fields encode log2(bytes), including unpadded ABI slots.
 unsigned scalarWidth(Type* t) {
-  if (t->isIntegerTy(8)) return 0;
-  if (t->isIntegerTy(16)) return 1;
+  if (t->isIntegerTy(1) || t->isIntegerTy(8)) return 0;
+  if (t->isIntegerTy(16) || t->isHalfTy() || t->isBFloatTy()) return 1;
   if (t->isIntegerTy(32) || t->isFloatTy()) return 2;
-  if (t->isIntegerTy(64) || t->isPointerTy()) return 3;
+  if (t->isIntegerTy(64) || t->isDoubleTy() || t->isPointerTy()) return 3;
   throw std::invalid_argument("unsupported scalar memory width");
 }
 
@@ -72,19 +80,31 @@ uint64_t literal(const Value* v) {
     return c->getZExtValue();
   }
   if (auto* c = dyn_cast<ConstantFP>(v)) {
-    require(c->getType()->isFloatTy(), "only FP32 constants supported");
+    require(c->getType()->isFloatTy() || c->getType()->isHalfTy() ||
+            c->getType()->isBFloatTy() || c->getType()->isDoubleTy(),
+            "only scalar FP constants supported");
     return c->getValueAPF().bitcastToAPInt().getZExtValue();
   }
   if (isa<ConstantPointerNull>(v)) return 0;
+  if (isa<UndefValue>(v)) return 0;
   if (auto* c = dyn_cast<ConstantExpr>(v))
-    if (c->getOpcode() == llvm::Instruction::IntToPtr) return literal(c->getOperand(0));
-  throw std::invalid_argument("expected constant integer or pointer");
+    if (c->getOpcode() == llvm::Instruction::IntToPtr ||
+        c->getOpcode() == llvm::Instruction::PtrToInt ||
+        c->getOpcode() == llvm::Instruction::AddrSpaceCast ||
+        c->getOpcode() == llvm::Instruction::BitCast)
+      return literal(c->getOperand(0));
+  std::string desc;
+  llvm::raw_string_ostream os(desc);
+  if (v) v->print(os);
+  throw std::invalid_argument("expected constant integer or pointer: " + desc);
 }
 
 uint32_t ub(const Value* value) {
   require(value->getType()->isPointerTy() && value->getType()->getPointerAddressSpace() == 6,
           "expected UB pointer in address space 6");
   auto n = literal(value);
+  // Bisheng represents an invalid/null __ubuf__ pointer as (inttoptr -1).
+  if (n == UINT64_MAX || n == UINT32_MAX) return UINT32_MAX;
   require(n < ubCapacity, "UB offset out of range");
   return n;
 }
@@ -325,16 +345,19 @@ struct Selector {
   int barVFlagId = -1;
   MachineFunction fn;
   std::map<const Value*, Operand> values;
+  std::map<const AllocaInst*, uint64_t> allocaOffsets;
+  uint64_t stackFrameSize = 0;
   std::map<uint64_t, Operand> constants;
   std::set<std::vector<int64_t>> events;
   bool optimize;
   bool shortCalls;
-  bool overlapParams = false;
+  bool overlapParams = false, overlapScalarWaits = false, earlyPipeSignals = false, pipeAwareBar = false, optPipeSched = false, optScalarPostRA = false, optRegalloc = false, optRegallocSplit = false, optConstReuse = false, optHotColdLayout = false, optBarDowngrade = false;
   VFOptions vfOptions = {};
   bool immediateZero = false;
   bool extendDivRem = true, extendedDivRem = false;
-  bool cube = false, reuseCubeDescriptors = false, pruneWords = false, forwardScalars = false, reuseFrame = false, earlyFrame = false;
+  bool cube = false, reuseCubeDescriptors = false, pruneWords = false, forwardScalars = false, reuseFrame = false, earlyFrame = false, prunePrologueFlag = false, rematFrameArgs = false;
   bool mixedEntry = false;
+  bool ascendc = false;
   bool reuseSecondPair = false;
   bool mergeStreams = true;
   std::optional<StreamBody> standaloneStream;
@@ -353,7 +376,7 @@ struct Selector {
     // Only hoist immutable data. In particular, the first PB register is
     // later overwritten by the PC-relative call sequence, so it cannot be
     // shared. Leave one-word immediates local to avoid extending lifetimes.
-    bool lift = inLoop && cache && n >= 32768 && !scratch;
+    bool lift = inLoop && cache && n >= (shortLiterals ? 65536ULL : 32768ULL) && !scratch;
     if (lift && invariants.count(n)) return invariants.at(n);
     lift = lift && invariants.size() < hoistLimit;
     auto& dst = lift ? prelude : fn;
@@ -427,6 +450,16 @@ struct Selector {
       }
       // Rematerialization disables the constant cache. The multiplier
       // belongs exclusively to this use, including in a packed VF call.
+      if (optimize && immediateMul && c.delta > 0 &&
+          (uint64_t(c.delta) & (uint64_t(c.delta) - 1)) == 0) {
+        auto r = fn.temp();
+        fn.emit("ADDI", {r, value(c.phase), 0});
+        unsigned sh = __builtin_ctzll(uint64_t(c.delta));
+        if (sh) fn.emit("SHLI", {r, int64_t(sh), 3});
+        if (c.base > 4095) fn.emit("ADD", {r, r, materialize(c.base, false)});
+        else if (c.base) fn.emit("ADDI", {r, r, c.base});
+        return r;
+      }
       auto r = materialize(c.delta,false);
       fn.emit("MUL",{r,value(c.phase),r});
       if (c.base>4095) fn.emit("ADD",{r,r,materialize(c.base,false)});
@@ -441,7 +474,48 @@ struct Selector {
       return reg;
     }
     auto it = values.find(v);
-    return it == values.end() ? materialize(literal(v)) : it->second;
+    if (it != values.end()) return it->second;
+    if (v->getType()->isIntegerTy(1) && isa<CmpInst>(v))
+      return materializeBool(v);
+    return materialize(literal(v));
+  }
+
+  // Match (x & 1) == 0/1 or != 0/1; returns {x&1, inverted} if matched.
+  static std::optional<std::pair<const Value*, bool>> matchMaskedBitCmp(const Value* v) {
+    auto* cmp = dyn_cast<ICmpInst>(v);
+    if (!cmp) return {};
+    auto pred = cmp->getPredicate();
+    if (pred != CmpInst::ICMP_EQ && pred != CmpInst::ICMP_NE) return {};
+    const Value* lhs = cmp->getOperand(0);
+    const Value* rhs = cmp->getOperand(1);
+    if (isa<ConstantInt>(lhs)) std::swap(lhs, rhs);
+    auto* c = dyn_cast<ConstantInt>(rhs);
+    if (!c || (c->getZExtValue() != 0 && c->getZExtValue() != 1)) return {};
+    if (!maskedBit(lhs)) return {};
+    bool inverted = (pred == CmpInst::ICMP_EQ) == (c->getZExtValue() == 0);
+    return std::make_pair(lhs, inverted);
+  }
+
+  Operand materializeBool(const Value* v) {
+    require(v->getType()->isIntegerTy(1), "expected i1 value");
+    if (auto it = values.find(v); it != values.end()) return it->second;
+    if (auto* c = dyn_cast<ConstantInt>(v)) return materialize(c->isOne() ? 1 : 0);
+    if (optimize) {
+      if (auto mb = matchMaskedBitCmp(v)) {
+        auto bit = value(mb->first);
+        if (!mb->second) return bit;
+        auto d = fn.temp();
+        fn.emit("XOR", {d, bit, materialize(1)});
+        return d;
+      }
+    }
+    auto bit = fn.temp();
+    auto done = nextLabel++;
+    fn.emit("MOVI", {bit, 0});
+    branchIf(v, false, done);
+    fn.emit("MOVI", {bit, 1});
+    fn.label(done);
+    return bit;
   }
 
   // Statically bounded vector copies may use one masked VST. A guarded
@@ -635,8 +709,12 @@ struct Selector {
       require(!call.hasOperandBundles() && call.getFunctionType()==callee.getFunctionType(),
               "invalid dynamic stream call");
       if (standaloneStream) return *standaloneStream;
-      return lowerDynamicCopy(callee,ub(call.getArgOperand(0)),ub(call.getArgOperand(1)),
-                              call.getArgOperand(2));
+      try {
+        return lowerDynamicCopy(callee,ub(call.getArgOperand(0)),ub(call.getArgOperand(1)),
+                                call.getArgOperand(2));
+      } catch (const std::invalid_argument&) {
+        if (!ascendc) throw;
+      }
     }
     // Enumerate the independent predicates of nested selects and PHIs.
     // A PHI phase denotes its incoming edge, irrespective of operand order.
@@ -671,8 +749,14 @@ struct Selector {
         while (auto* sel=dyn_cast<SelectInst>(v))
           v=second(sel->getCondition()) ? sel->getFalseValue() : sel->getTrueValue();
         if (isa<PHINode>(v)) {
-          auto c=ubChoice(v);
-          args.emplace_back(second(c.phase) ? c.second : c.first);
+          if (ascendc) {
+            args.emplace_back(v);
+          } else {
+            auto c=ubChoice(v);
+            args.emplace_back(second(c.phase) ? c.second : c.first);
+          }
+        } else if (ascendc && !isa<Constant>(v)) {
+          args.emplace_back(v);
         } else args.emplace_back(ub(v));
       }
       if (std::find(paths.begin(),paths.end(),args)==paths.end()) paths.push_back(std::move(args));
@@ -680,6 +764,18 @@ struct Selector {
     bool condition=paths.size()>1;
     auto& even=paths.front();
     std::unique_ptr<Function> flat;
+    auto cfgArgs = [&]() {
+      std::vector<VFWord> mixed = even;
+      if (condition) {
+        for (unsigned i = 0; i < mixed.size() && i < call.arg_size(); ++i) {
+          bool varies = false;
+          for (size_t p = 1; p < paths.size(); ++p)
+            if (paths[p][i] != even[i]) { varies = true; break; }
+          if (varies) mixed[i] = call.getArgOperand(i);
+        }
+      }
+      return mixed;
+    };
     if (callee.size() > 1) {
       if (!condition && std::all_of(even.begin(),even.end(),[](const auto& v) {
             return std::holds_alternative<uint32_t>(v);
@@ -690,8 +786,16 @@ struct Selector {
           auto [data,params] = lowerVector(callee,args);
           return {data,std::vector<VFWord>(params.begin(),params.end())};
         } catch (const std::invalid_argument&) {
-          // The specialized 1-argument fill checker owns its layout rules.
-          if (args.size()==1) throw;
+          // The specialized 1-argument fill checker owns its layout rules
+          // for 4/6-block top-tested pge/vci fill loops; let other 1-arg
+          // static VFs (e.g. rotated 3-block Ascend C loops) fall through
+          // to flattenVF + selectBody.
+          auto* first = dyn_cast<CallInst>(&callee.front().front());
+          bool isFillTemplate = args.size()==1 && (callee.size()==4 || callee.size()==6) &&
+              first && first->getCalledFunction() &&
+              (first->getCalledFunction()->getName().starts_with("llvm.hivm.pge.") ||
+               first->getCalledFunction()->getName() == "llvm.hivm.vci.v64i32");
+          if (isFillTemplate) throw;
         }
       }
       const auto* firstOp = dyn_cast<CallInst>(&callee.front().front());
@@ -709,7 +813,13 @@ struct Selector {
         words.back() = call.getArgOperand(0);
         return {data,words};
       }
-      flat=flattenVF(callee);
+      try {
+        flat=flattenVF(callee, &call, vfOptions.flattenLimit);
+      } catch (const std::invalid_argument& e) {
+        if (ascendc && std::string(e.what()).find("dynamic or excessive VF loop") != std::string::npos)
+          return lowerVectorCFG(callee, cfgArgs(), &call, vfOptions);
+        throw;
+      }
     }
     auto selectPaths=[&](const Function& body, VFOptions options)->StreamBody {
       // Prefer one parameter block for short alternating calls. Extra words
@@ -770,10 +880,26 @@ struct Selector {
       } catch (const std::invalid_argument&) {
         // Longer vector live ranges or a different PB layout can make the
         // reordered trace unencodable. Retry the unmodified SSA order.
-        flat=flattenVF(callee);
+        flat=flattenVF(callee, &call, vfOptions.flattenLimit);
       }
     }
-    return selectBody(flat ? *flat : callee);
+    try {
+      return selectBody(flat ? *flat : callee);
+    } catch (const std::invalid_argument& e) {
+      if (ascendc) {
+        std::string msg = e.what();
+        if (msg.find("expected static UB pointer") != std::string::npos ||
+            msg.find("unsupported instruction") != std::string::npos ||
+            msg.find("incompatible mask") != std::string::npos ||
+            msg.find("store reads inactive lanes") != std::string::npos ||
+            msg.find("unordered overlap after store") != std::string::npos ||
+            msg.find("unbounded register gather index") != std::string::npos ||
+            msg.find("PUSH_PB exceeds") != std::string::npos ||
+            msg.find("vector register exhaustion") != std::string::npos)
+          return lowerVectorCFG(callee, cfgArgs(), &call, vfOptions);
+      }
+      throw;
+    }
   }
 
   // Byte offsets are unsigned and bounded by an explicit mask. Validate
@@ -792,6 +918,7 @@ struct Selector {
 
   Operand ubOperand(const Value* arg, const CallInst* dma=nullptr) {
     if (auto* gep = dyn_cast<GetElementPtrInst>(arg)) {
+      if (ascendc && values.count(arg)) return values.at(arg);
       require(dma, "indexed UB requires DMA descriptor");
       if (proveUBDma(*gep,*dma)) return values.at(arg);
       auto desc = literal(dma->getArgOperand(2));
@@ -802,7 +929,7 @@ struct Selector {
       checkUBIndex(*gep,32,(rows-1)*stride+bytes);
       return values.at(arg);
     }
-    if (isa<SelectInst,PHINode>(arg)) return value(arg);
+    if (isa<SelectInst,PHINode>(arg) || (ascendc && values.count(arg))) return value(arg);
     return materialize(ub(arg));
   }
 
@@ -899,6 +1026,10 @@ struct Selector {
     auto bit = value(cmp->getOperand(0));
     auto result = fn.temp();
     if (delta >= -2048 && delta < 2048) fn.emit("MULI",{result,bit,delta});
+    else if (optimize && immediateMul && delta > 0 && (uint64_t(delta) & (uint64_t(delta) - 1)) == 0) {
+      fn.emit("ADDI",{result,bit,0});
+      fn.emit("SHLI",{result,int64_t(__builtin_ctzll(uint64_t(delta))),3});
+    }
     else fn.emit("MUL",{result,bit,materialize(delta)});
     if (base > 4095) fn.emit("ADD",{result,result,materialize(base)});
     else if (base) fn.emit("ADDI",{result,result,base});
@@ -917,6 +1048,19 @@ struct Selector {
   }
 
   void registerFlag(int64_t a, int64_t b, const Value* id, bool set) {
+    if (cube) {
+      require(a != 1 && b != 1, "invalid Cube event");
+      auto r = value(id);
+      fn.emit(set ? "SET_FLAG" : "WAIT_FLAG", {a, b, r});
+      return;
+    }
+    if (ascendc) {
+      auto r = value(id);
+      if (set && a == 1) fn.emit("SET_FLAG_V",{b,r});
+      else if (!set && b == 1) fn.emit("WAIT_FLAG_V",{a,r});
+      else fn.emit(set ? "SET_FLAG" : "WAIT_FLAG",{a,b,r});
+      return;
+    }
     auto* sel=dyn_cast<SelectInst>(id);
     auto base = alternatingBase(id,8);
     if (alternatingSelect(sel)) base = literal(sel->getTrueValue());
@@ -963,7 +1107,8 @@ struct Selector {
   }
 
   void vectorCall(const CallInst& call, const Function& callee) {
-    require(callee.hasInternalLinkage() && callee.getCallingConv() == 999 &&
+    require((callee.hasLocalLinkage() || (ascendc && !callee.isDeclaration())) &&
+            callee.getCallingConv() == 999 &&
             call.getCallingConv() == 999 && call.getType()->isVoidTy(), "invalid VF ABI");
     if (&call==fusedNext) {
       fusedNext = nullptr;
@@ -971,7 +1116,10 @@ struct Selector {
     }
     auto fused = adjacentStreams(call,callee);
     auto [code, slots] = fused ? std::move(*fused) : vectorBody(call,callee);
-    if (optimize) scheduleVector(code);
+    if (optimize) {
+      if (vfOptions.scheduleBlocks) scheduleVectorBlocks(code);
+      else scheduleVector(code);
+    }
     require(!slots.empty() && slots.size() <= 20 && !code.empty() && !(code.size() % 4),
             "invalid VF or PUSH_PB layout");
     // Different UB bases can change literal sharing and therefore the PB
@@ -1165,7 +1313,17 @@ struct Selector {
       return vectorCall(call, *callee);
     }
     auto name = callee->getName();
-    if (callee->getIntrinsicID() == Intrinsic::ctlz || callee->getIntrinsicID() == Intrinsic::cttz) {
+    auto iid = callee->getIntrinsicID();
+    if (iid == Intrinsic::lifetime_start || iid == Intrinsic::lifetime_end ||
+        iid == Intrinsic::assume || iid == Intrinsic::experimental_noalias_scope_decl ||
+        iid == Intrinsic::dbg_value || iid == Intrinsic::dbg_declare ||
+        iid == Intrinsic::dbg_assign)
+      return;
+    if (iid == Intrinsic::annotation || iid == Intrinsic::ptr_annotation) {
+      values.emplace(&call, value(call.getArgOperand(0)));
+      return;
+    }
+    if (iid == Intrinsic::ctlz || iid == Intrinsic::cttz) {
       // Both zero-is-poison settings permit a defined width result at zero.
       auto src = extend(call.getArgOperand(0), false);
       bool narrow = call.getType()->isIntegerTy(32);
@@ -1200,8 +1358,130 @@ struct Selector {
       values.emplace(&call,dst);
       return;
     }
-    if (callee->getIntrinsicID() == Intrinsic::smin || callee->getIntrinsicID() == Intrinsic::smax)
-      return signedOp(call,callee->getIntrinsicID() == Intrinsic::smin ? "MIN" : "MAX");
+    if ((iid == Intrinsic::fshl || iid == Intrinsic::fshr) && call.arg_size() == 3 &&
+        (call.getType()->isIntegerTy(32) || call.getType()->isIntegerTy(64))) {
+      bool isRight = (iid == Intrinsic::fshr);
+      bool w32 = call.getType()->isIntegerTy(32);
+      uint64_t bits = w32 ? 32 : 64;
+      auto a = value(call.getArgOperand(0));
+      auto b = value(call.getArgOperand(1));
+      auto* cshift = dyn_cast<ConstantInt>(call.getArgOperand(2));
+      auto dst = fn.temp();
+      if (cshift) {
+        uint64_t s = cshift->getZExtValue() % bits;
+        if (s == 0) {
+          Operand src = isRight ? b : a;
+          if (w32) fn.emit("ZEROEXT", {dst, src, 2});
+          else fn.emit("ADDI", {dst, src, 0});
+        } else {
+          uint64_t lsh = isRight ? (bits - s) : s;
+          uint64_t rsh = isRight ? s : (bits - s);
+          auto hi = fn.temp(), lo = fn.temp();
+          fn.emit("ADDI", {hi, a, 0});
+          fn.emit("SHLI", {hi, int64_t(lsh), 3});
+          if (w32) fn.emit("ZEROEXT", {lo, b, 2});
+          else fn.emit("ADDI", {lo, b, 0});
+          fn.emit("SHRI", {lo, int64_t(rsh), 1});
+          fn.emit("OR", {dst, hi, lo});
+          if (w32) fn.emit("ZEROEXT", {dst, dst, 2});
+        }
+      } else {
+        auto s = fn.temp(), inv = fn.temp(), hi = fn.temp(), lo = fn.temp(), comb = fn.temp();
+        fn.emit("AND", {s, value(call.getArgOperand(2)), materialize(bits - 1)});
+        fn.emit("SUB", {inv, materialize(bits), s});
+        fn.emit("ADDI", {hi, a, 0});
+        fn.emit("SHL", {hi, isRight ? inv : s, 3});
+        if (w32) fn.emit("ZEROEXT", {lo, b, 2});
+        else fn.emit("ADDI", {lo, b, 0});
+        fn.emit("SHR", {lo, isRight ? s : inv, 1});
+        fn.emit("OR", {comb, hi, lo});
+        Operand zeroRes = isRight ? b : a;
+        if (w32) {
+          fn.emit("ZEROEXT", {comb, comb, 2});
+          auto zext = fn.temp();
+          fn.emit("ZEROEXT", {zext, zeroRes, 2});
+          zeroRes = zext;
+        }
+        ++fn.group;
+        fn.emit("CMPI", {s, 0, 0});
+        fn.emit("SEL", {dst, zeroRes, comb, 3});
+        ++fn.group;
+      }
+      values.emplace(&call, dst);
+      return;
+    }
+    if (iid == Intrinsic::memset && call.arg_size() == 4) {
+      auto* lenC = dyn_cast<ConstantInt>(call.getArgOperand(2));
+      require(lenC, "dynamic memset not supported");
+      uint64_t len = lenC->getZExtValue();
+      auto base = value(call.getArgOperand(0));
+      auto* valC = dyn_cast<ConstantInt>(call.getArgOperand(1));
+      uint64_t byteVal = valC ? (valC->getZExtValue() & 0xff) : 0;
+      uint64_t word64 = byteVal * 0x0101010101010101ULL;
+      Operand fill64 = valC ? materialize(word64) : [&]() {
+        auto r = fn.temp();
+        fn.emit("AND", {r, value(call.getArgOperand(1)), materialize(0xff)});
+        fn.emit("MUL", {r, r, materialize(0x0101010101010101ULL), 1});
+        return r;
+      }();
+      uint64_t off = 0;
+      while (off + 8 <= len) {
+        fn.emit("ST_IO", {fill64, base, int64_t(off), 3});
+        off += 8;
+      }
+      while (off + 4 <= len) {
+        fn.emit("ST_IO", {fill64, base, int64_t(off), 2});
+        off += 4;
+      }
+      while (off < len) {
+        fn.emit("ST_IO", {fill64, base, int64_t(off), 0});
+        off += 1;
+      }
+      return;
+    }
+    if (iid == Intrinsic::smin || iid == Intrinsic::smax)
+      return signedOp(call, iid == Intrinsic::smin ? "MIN" : "MAX");
+    if (iid == Intrinsic::umin || iid == Intrinsic::umax) {
+      auto dst = fn.temp();
+      auto x = extend(call.getArgOperand(0), false);
+      auto y = extend(call.getArgOperand(1), false);
+      if (call.getType()->isIntegerTy(64)) {
+        // dav-c310 has no unsigned 64-bit MIN/MAX (type=1 is an illegal opcode);
+        // lower to CMP.LT.u64 + SEL.b64.
+        fn.emit("CMP", {x, y, 2, 1});
+        if (iid == Intrinsic::umin) fn.emit("SEL", {dst, x, y, 3});
+        else fn.emit("SEL", {dst, y, x, 3});
+      } else {
+        std::string op = iid == Intrinsic::umin ? "MIN" : "MAX";
+        fn.emit(op, {dst, x, y});
+      }
+      values.emplace(&call, dst);
+      return;
+    }
+    if ((iid == Intrinsic::fmuladd || iid == Intrinsic::fma) &&
+        call.arg_size() == 3 && call.getType()->isFloatTy()) {
+      auto prod = fn.temp(), dst = fn.temp();
+      fn.emit("MUL", {prod, value(call.getArgOperand(0)), value(call.getArgOperand(1)), 2});
+      fn.emit("ADD", {dst, prod, value(call.getArgOperand(2)), 2});
+      values.emplace(&call, dst);
+      return;
+    }
+    if (iid == Intrinsic::usub_sat && call.arg_size() == 2 &&
+        (call.getType()->isIntegerTy(8) || call.getType()->isIntegerTy(16) ||
+         call.getType()->isIntegerTy(32) || call.getType()->isIntegerTy(64))) {
+      auto mx = fn.temp(), dst = fn.temp();
+      auto x = extend(call.getArgOperand(0), false);
+      auto y = extend(call.getArgOperand(1), false);
+      if (call.getType()->isIntegerTy(64)) {
+        fn.emit("CMP", {x, y, 2, 1});
+        fn.emit("SEL", {mx, y, x, 3});
+      } else {
+        fn.emit("MAX", {mx, x, y});
+      }
+      fn.emit("SUB", {dst, mx, y});
+      values.emplace(&call, dst);
+      return;
+    }
     require(name.consume_front("llvm.hivm."), "unrecognized call @" + name.str());
     auto arg = [&](unsigned i){ return call.getArgOperand(i); };
     auto signature = [&](bool result, std::initializer_list<unsigned> spaces) {
@@ -1221,30 +1501,21 @@ struct Selector {
       return;
     }
     if (cube && (name == "SET.MTE2.NZ.PARA" || name == "SET.ND.PARA" ||
-                 name == "SET.QUANT.PRE.v300")) {
+                 name == "SET.LOOP3.PARA" || name == "SET.QUANT.PRE.v300")) {
       signature(false,{0});
-      fn.emit("MOV_X2SPR",{name=="SET.MTE2.NZ.PARA" ? 127 : name=="SET.ND.PARA" ? 97 : 65,
+      fn.emit("MOV_X2SPR",{name=="SET.MTE2.NZ.PARA" ? 127 :
+                           (name=="SET.ND.PARA" || name=="SET.LOOP3.PARA") ? 97 : 65,
                            value(arg(0))});
       return;
     }
     auto localAddress = [&](unsigned i, uint64_t limit) {
-      if (cube && isa<PHINode>(arg(i))) {
-        require(arg(i)->getType()->getPointerAddressSpace()==2 && limit==512*1024,
-                "invalid Cube PHI address");
-        return values.at(arg(i));
-      }
-      if (cube && isa<IntToPtrInst>(arg(i))) {
-        // The cast selector verified every incoming offset and every
-        // consumer's full tile before binding the integer register.
-        unsigned space = arg(i)->getType()->getPointerAddressSpace();
-        require((space==2 && limit==512*1024) || (space==5 && limit==256*1024),
-                "invalid Cube tile address space");
-        return values.at(arg(i));
-      }
-      if (cube && isa<SelectInst>(arg(i))) {
+      if (cube && (isa<PHINode>(arg(i)) || isa<IntToPtrInst>(arg(i)) ||
+                   isa<SelectInst>(arg(i)) || isa<GetElementPtrInst>(arg(i)) ||
+                   isa<LoadInst>(arg(i)) || (ascendc && values.count(arg(i))))) {
         unsigned space = arg(i)->getType()->getPointerAddressSpace();
         require(((space==3 || space==4) && limit==64*1024) ||
-                (space==2 && limit==512*1024) || (space==5 && limit==256*1024),"invalid selected Cube address");
+                (space==2 && limit==512*1024) || (space==5 && limit==256*1024),
+                "invalid Cube local address space");
         return values.at(arg(i));
       }
       uint64_t offset = literal(arg(i));
@@ -1298,6 +1569,10 @@ struct Selector {
     }
     if (!cube && name=="MOV.UB.TO.L1.v310") {
       signature(false,{2,6,0});
+      if (ascendc) {
+        fn.emit("MOV_UB_TO_L1",{value(arg(0)),ubOperand(arg(1),&call),value(arg(2))});
+        return;
+      }
       // Bits 4..15 encode the number of bursts. Length and both gaps
       // count 32-byte blocks. No trailing gap follows the last burst.
       uint64_t desc = literal(arg(2)), count = (desc>>4)&4095;
@@ -1332,6 +1607,14 @@ struct Selector {
               "invalid UB to L1 transfer extent");
       auto dst = value(arg(0));
       fn.emit("MOV_UB_TO_L1",{dst,materialize(src),materialize(desc)});
+      return;
+    }
+    if (cube && name=="CREATE.CBUF.MATRIX.bf16.ui") {
+      signature(false,{2,0,0});
+      auto dest = localAddress(0,512*1024);
+      auto count = value(arg(1));
+      fn.emit("MOV_X2SPR",{15,value(arg(2))}); // L0_SET_VALUE
+      fn.emit("SET_L1_2D",{dest,count,0}); // b16
       return;
     }
     if (cube && (name=="CREATE.CBUF.MATRIX.f16.h" || name=="CREATE.CBUF.MATRIX.bf16.ori" ||
@@ -1400,14 +1683,16 @@ struct Selector {
               {dst,value(arg(1)),value(arg(2)),value(arg(3)),op==CubeOp::ND2NZ8 ? 0 : 1});
       return;
     }
+    bool load4 = op==CubeOp::LoadA4 || op==CubeOp::LoadB4;
     bool load8 = op==CubeOp::LoadA8 || op==CubeOp::LoadB8;
-    if (load8 || op==CubeOp::LoadA16 || op==CubeOp::LoadB16) {
-      bool a = op==CubeOp::LoadA16 || op==CubeOp::LoadA8;
+    if (load4 || load8 || op==CubeOp::LoadA16 || op==CubeOp::LoadB16) {
+      bool a = op==CubeOp::LoadA16 || op==CubeOp::LoadA8 || op==CubeOp::LoadA4;
       signature(false,{a ? 3u : 4u,2,0,0,0});
       auto transpose = literal(arg(4));
       require(transpose<=1, "invalid Cube transpose bit");
+      int64_t type = load4 ? 2 : load8 ? 0 : 1;
       fn.emit(a ? "LOAD_L1_TO_L0A_2DV2" : "LOAD_L1_TO_L0B_2DV2",
-              {localAddress(0,64*1024),localAddress(1,512*1024),value(arg(2)),value(arg(3)),load8 ? 0 : 1,int64_t(transpose)});
+              {localAddress(0,64*1024),localAddress(1,512*1024),value(arg(2)),value(arg(3)),type,int64_t(transpose)});
       return;
     }
     if (op==CubeOp::MadFP16 || op==CubeOp::MadBF16 || op==CubeOp::MadS8) {
@@ -1436,17 +1721,21 @@ struct Selector {
     }
     if (cube) require(!name.starts_with("MOV.") && name!="SET.MOV.PAD.VAL",
                       "vector DMA in Cube kernel");
-    if (!cube && name=="GET.SUBBLOCKID") {
+    if (name=="GET.SUBBLOCKID") {
       signature(true,{});
       auto r = fn.temp();
       fn.emit("MOV_SPR2X", {r,96});
       values.emplace(&call,r);
       return;
     }
-    if (name == "GET.CTRL" || name == "GET.BLOCK.ID" || name == "GET.BLOCK.IDX" || name == "GET.BLOCK.DIM") {
+    if (name == "GET.CTRL" || name == "GET.BLOCK.ID" || name == "GET.BLOCK.IDX" ||
+        name == "GET.BLOCK.DIM" || name == "GET.SYS.VA.BASE") {
       signature(true, {});
       auto r = fn.temp();
-      fn.emit("MOV_SPR2X", {r, name == "GET.CTRL" ? 3 : name == "GET.BLOCK.DIM" ? 9 : 1});
+      int spr = name == "GET.CTRL" ? 3 :
+                name == "GET.BLOCK.DIM" ? 9 :
+                name == "GET.SYS.VA.BASE" ? 67 : 1;
+      fn.emit("MOV_SPR2X", {r, spr});
       values.emplace(&call, r);
     } else if (name == "SBITSET0" || name == "SBITSET1") {
       signature(true, {0,0});
@@ -1456,13 +1745,35 @@ struct Selector {
       if (!reuse) fn.emit("ADDI", {d, src, 0});
       fn.emit(name.str(), {d, value(arg(1))});
       values.emplace(&call, d);
-    } else if (name == "SET.CTRL" || name == "SET.MOV.PAD.VAL") {
+    } else if (name == "SET.CTRL" || name == "SET.MOV.PAD.VAL" ||
+               name == "SET.ST.ATOMIC.CFG" || name == "SET.LOOP.SIZE.UBTOOUT" ||
+               name == "SET.LOOP.SIZE.OUTTOUB" || name == "SET.LOOP3.PARA") {
       signature(false, {0});
-      fn.emit("MOV_X2SPR", {name == "SET.CTRL" ? 3 : 70, value(arg(0))});
+      int spr = name == "SET.CTRL" ? 3 :
+                name == "SET.MOV.PAD.VAL" ? 70 :
+                name == "SET.ST.ATOMIC.CFG" ? 90 :
+                name == "SET.LOOP.SIZE.UBTOOUT" ? 112 :
+                name == "SET.LOOP.SIZE.OUTTOUB" ? 105 : 97;
+      fn.emit("MOV_X2SPR", {spr, value(arg(0))});
+    } else if (name == "MOVEMASK.V300") {
+      signature(false, {0,0});
+      auto mask = literal(arg(0));
+      require(mask <= 1, "invalid MOVEMASK selector");
+      fn.emit("MOVEMASK", {int64_t(mask), value(arg(1))});
+    } else if (name == "DSB") {
+      signature(false, {0});
+      auto mem = literal(arg(0));
+      require(mem <= 7, "invalid DSB memory scope");
+      fn.emit("DSB", {int64_t(mem)});
     } else if (name == "DCCI") {
       signature(false, {1,0});
       require(literal(arg(1)) == 0, "only single-line GM DCCI is supported");
       fn.emit("DCCI",{value(arg(0)),0});
+    } else if (name == "DCCI.DST") {
+      signature(false, {1,0,0});
+      auto entire = literal(arg(1)), dst = literal(arg(2));
+      require(entire <= 1 && dst <= 3, "invalid DCCI.DST mode");
+      fn.emit("DCCI", {value(arg(0)), int64_t(entire), int64_t(dst)});
     } else if (name == "SET.INTRA.BLOCKI.mode" || name == "WAIT.INTRA.BLOCKI.mode" ||
                name == "SET.INTRA.BLOCK.mode" || name == "WAIT.INTRA.BLOCK.mode") {
       signature(false,{0,0});
@@ -1480,20 +1791,28 @@ struct Selector {
         if (vector) fn.emit(set ? "SET_INTRA_BLOCKI_V" : "WAIT_INTRA_BLOCKI_V",{int64_t(id)});
         else fn.emit(set ? "SET_INTRA_BLOCKI" : "WAIT_INTRA_BLOCKI",{pipe,int64_t(id)});
       } else {
-        require(boundedIntraId(arg(1),limit), "unproven inter-core event id");
+        if (!ascendc) require(boundedIntraId(arg(1),limit), "unproven inter-core event id");
         auto reg = value(arg(1));
         if (vector) fn.emit(set ? "SET_INTRA_BLOCK_V" : "WAIT_INTRA_BLOCK_V",{reg});
         else fn.emit(set ? "SET_INTRA_BLOCK" : "WAIT_INTRA_BLOCK",{pipe,reg});
       }
-    } else if (name == "SET.CROSS.CORE" || name == "WAIT.FLAG.DEV.PIPE.IMM") {
+    } else if (name == "SET.CROSS.CORE" || name == "WAIT.FLAG.DEV.PIPE.IMM" ||
+               name == "WAIT.FLAG.DEV.PIPE.REG") {
       signature(false,{0,0});
       int64_t pipe = literal(arg(0));
-      require(pipe == 0 || pipe == (cube ? 10 : 5), "unsupported inter-core pipeline");
+      bool vector = !cube && pipe == 1 && (name == "WAIT.FLAG.DEV.PIPE.REG" || ascendc);
+      require(vector || pipe == 0 || pipe == (cube ? 10 : 5) ||
+              (ascendc && (pipe == 3 || pipe == 4 || pipe == 5 || pipe == 10)),
+              "unsupported inter-core pipeline");
       if (name == "SET.CROSS.CORE") fn.emit("SET_CROSS_CORE",{pipe,value(arg(1))});
-      else {
+      else if (name == "WAIT.FLAG.DEV.PIPE.IMM") {
         auto id = literal(arg(1));
         require(id < 256, "invalid inter-core event id");
-        fn.emit("WAIT_FLAG_DEVI",{pipe,int64_t(id)});
+        if (vector) fn.emit("WAIT_FLAG_DEVI_V",{int64_t(id)});
+        else fn.emit("WAIT_FLAG_DEVI",{pipe,int64_t(id)});
+      } else {
+        if (vector) fn.emit("WAIT_FLAG_DEV_V",{value(arg(1))});
+        else fn.emit("WAIT_FLAG_DEV",{pipe,value(arg(1))});
       }
     } else if (name == "BARRIER") {
       signature(false, {0});
@@ -1517,11 +1836,11 @@ struct Selector {
       int64_t a = literal(arg(0)), b = literal(arg(1)), id = literal(arg(2));
       require(!cube || (a!=1 && b!=1 && id>=0 && id<8), "invalid Cube event");
       if (name == "SET.FLAG.IMM" || name == "SET.FLAG.REG") {
-        require(events.insert({a,b,id}).second, "duplicate event");
+        if (!ascendc) require(events.insert({a,b,id}).second, "duplicate event");
         if (a == 1) fn.emit("SET_FLAGI_V", {b,id});
         else fn.emit("SET_FLAGI", {a,b,id});
       } else {
-        require(events.erase({a,b,id}), "unmatched wait");
+        if (!ascendc) require(events.erase({a,b,id}), "unmatched wait");
         if (b == 1) fn.emit("WAIT_FLAGI_V", {a,id});
         else fn.emit("WAIT_FLAGI", {a,b,id});
       }
@@ -1558,7 +1877,10 @@ struct Selector {
       fn.emit("MOV_UB_TO_UB", {ubOperand(arg(0)), ubOperand(arg(1)), value(arg(2))});
     } else if (name.consume_front("MOV.OUT.TO.UB.ALIGN.V2.") && name.consume_back(".DV")) {
       signature(false, {6,1,0,0});
-      static const std::map<std::string, int> widths = {{"f32",2},{"i32",2},{"u32",2},{"s32",2},{"f16",1},{"bf16",1},{"i16",1},{"s16",1},{"i8",0},{"s8",0}};
+      static const std::map<std::string, int> widths = {
+          {"f32",2},{"i32",2},{"u32",2},{"s32",2},
+          {"f16",1},{"bf16",1},{"i16",1},{"u16",1},{"s16",1},
+          {"i8",0},{"u8",0},{"s8",0}};
       require(widths.count(name.str()), "unsupported DMA type");
       if (auto* g = dyn_cast<GlobalVariable>(arg(1))) {
         require(widths.at(name.str())==2, "expected 32-bit table DMA");
@@ -1636,16 +1958,43 @@ struct Selector {
       }
       return {base,static_cast<int64_t>(off)};
     }
+    static auto usesSysVaBase = [](const Value* v) -> bool {
+      auto rec = [](auto& self, const Value* cur, unsigned depth) -> bool {
+        if (!cur || depth > 8) return false;
+        if (auto* c = dyn_cast<CallInst>(cur))
+          return c->getCalledFunction() && c->getCalledFunction()->getName() == "llvm.hivm.GET.SYS.VA.BASE";
+        if (auto* gep = dyn_cast<GetElementPtrInst>(cur)) {
+          for (const Use& u : gep->operands())
+            if (self(self, u.get(), depth + 1)) return true;
+          return false;
+        }
+        if (auto* op = dyn_cast<BinaryOperator>(cur))
+          return self(self, op->getOperand(0), depth + 1) || self(self, op->getOperand(1), depth + 1);
+        if (auto* cast = dyn_cast<CastInst>(cur))
+          return self(self, cast->getOperand(0), depth + 1);
+        if (auto* sel = dyn_cast<SelectInst>(cur))
+          return self(self, sel->getTrueValue(), depth + 1) || self(self, sel->getFalseValue(), depth + 1);
+        if (auto* phi = dyn_cast<PHINode>(cur)) {
+          for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+            if (self(self, phi->getIncomingValue(i), depth + 1)) return true;
+        }
+        return false;
+      };
+      return rec(rec, v, 0);
+    };
+    if (ascendc && usesSysVaBase(ptr)) return {value(ptr), 0};
     auto* indexed = dyn_cast<GetElementPtrInst>(ptr);
-    if (indexed) checkUBIndex(*indexed,bytes,bytes);
+    if (indexed && !ascendc) checkUBIndex(*indexed,bytes,bytes);
     auto* choice = dyn_cast<SelectInst>(ptr);
-    if (choice) {
+    if (choice && !ascendc) {
       for (auto* arm : {choice->getTrueValue(),choice->getFalseValue()}) {
         auto off = ub(arm);
         require(off%bytes==0 && off+bytes<=ubCapacity, "invalid selected UB scalar address");
       }
     }
-    auto offset = indexed || choice ? 0 : ub(ptr);
+    bool dynamicPtr = indexed || choice || isa<PHINode>(ptr) ||
+                      (ascendc && (isa<IntToPtrInst>(ptr) || isa<LoadInst>(ptr)));
+    auto offset = dynamicPtr ? 0 : ub(ptr);
     require(offset % bytes == 0, "unaligned UB scalar access");
     // Last pressure retry only. The base is private to this indexed
     // access, so the address and alignment mask each need one scratch.
@@ -1679,9 +2028,9 @@ struct Selector {
       // The alignment mask dies before scalar data materialization.
       scratch = mask;
     }
-    if (!indexed && !choice && offset <= 2047) return {it->second, offset};
+    if (!dynamicPtr && offset <= 2047) return {it->second, offset};
     auto base = fn.temp();
-    fn.emit("ADD", {base,it->second,(indexed || choice) ? value(ptr) : materialize(offset)});
+    fn.emit("ADD", {base,it->second,dynamicPtr ? value(ptr) : materialize(offset)});
     return {base,0};
   }
 
@@ -1740,25 +2089,37 @@ struct Selector {
     return true;
   }
 
+  static bool isBranchOnlyPredicateJoin(const Value* v) {
+    if (!predicateJoin(v)) return false;
+    SmallVector<const Value*, 16> work{v};
+    SmallPtrSet<const Value*, 16> seen;
+    while (!work.empty()) {
+      const Value* cur = work.pop_back_val();
+      if (!seen.insert(cur).second) continue;
+      auto* op = cast<BinaryOperator>(cur);
+      for (const Value* in : {op->getOperand(0), op->getOperand(1)}) {
+        if (isa<CmpInst>(in)) continue;
+        if (predicateJoin(in)) { work.push_back(in); continue; }
+        return false;
+      }
+      for (const User* u : op->users()) {
+        if (isa<BranchInst>(u)) continue;
+        if (predicateJoin(u)) { work.push_back(u); continue; }
+        return false;
+      }
+    }
+    return true;
+  }
+
   void scalar(const llvm::Instruction& inst) {
-    if (predicateJoin(&inst)) {
-      // branchIf lowers the comparison tree at its branch. Keep original
-      // loads and arithmetic in SSA order, including an eager RHS load.
-      // Permit a comparison subtree shared by separate branches. Within a
-      // branch keep the expansion linear by rejecting repeated join nodes.
-      auto input = [](const Value* v) {
-        return isa<CmpInst>(v) || predicateJoin(v);
-      };
-      require(input(inst.getOperand(0)) && input(inst.getOperand(1)) &&
-              llvm::all_of(inst.users(),[](auto* u){ return isa<BranchInst>(u) || predicateJoin(u); }),
-              "expected comparison tree feeding branches");
+    if (isBranchOnlyPredicateJoin(&inst)) {
+      // branchIf lowers the comparison tree at its branch.
       return;
     }
     if (auto* freeze = dyn_cast<FreezeInst>(&inst)) {
       auto* src = freeze->getOperand(0);
-      require((src->getType()->isIntegerTy(32) || src->getType()->isIntegerTy(64)) &&
-              !isa<UndefValue>(src), "unsupported freeze operand");
-      values.emplace(&inst,value(src));
+      require(!isa<UndefValue>(src), "unsupported freeze operand");
+      values.emplace(&inst, src->getType()->isIntegerTy(1) ? materializeBool(src) : value(src));
       return;
     }
     if (auto* choice = dyn_cast<SelectInst>(&inst)) {
@@ -1768,8 +2129,23 @@ struct Selector {
         values.emplace(choice,dst);
         return;
       }
+      if (choice->getType()->isIntegerTy(1)) {
+        auto* arm = dyn_cast<ConstantInt>(choice->getTrueValue());
+        auto* other = dyn_cast<ConstantInt>(choice->getFalseValue());
+        bool isOr = arm && arm->isOne() && isa<ICmpInst>(choice->getFalseValue());
+        bool isAnd = other && other->isZero() && isa<ICmpInst>(choice->getTrueValue());
+        bool branchOnly = (isOr || isAnd) && isa<ICmpInst>(choice->getCondition()) && !choice->use_empty() &&
+            llvm::all_of(choice->users(), [&](const User* u) {
+              auto* br = dyn_cast<BranchInst>(u);
+              return br && br->isConditional() && br->getCondition() == choice;
+            });
+        if (branchOnly) return; // branchIf emits both compares on the paths where needed.
+        if (cube && arm && arm->isZero() && isa<ICmpInst>(choice->getFalseValue()) &&
+            !choice->use_empty() && llvm::all_of(choice->users(), [](const User* u){ return isa<BranchInst>(u); }))
+          require(false, "expected a short-circuit branch");
+      }
       auto* type = choice->getType();
-      bool gm = type->isPointerTy() && type->getPointerAddressSpace() == 1;
+      bool gm = type->isPointerTy() && (type->getPointerAddressSpace() == 1 || type->getPointerAddressSpace() == 0);
       auto* cmp=dyn_cast<ICmpInst>(choice->getCondition());
       bool simplePhase=cmp && cmp->getPredicate()==CmpInst::ICMP_EQ &&
           maskedBit(cmp->getOperand(0)) && isa<Constant>(choice->getTrueValue()) &&
@@ -1777,20 +2153,20 @@ struct Selector {
           literal(cmp->getOperand(1))==0;
       bool checkedSelect = !cube && !simplePhase && type->isPointerTy() &&
                       type->getPointerAddressSpace()==6 && checkedUBUsers(*choice);
-      if ((type->isIntegerTy(64) || type->isIntegerTy(32) || gm || checkedSelect) &&
-          isa<CmpInst,PHINode>(choice->getCondition())) {
-        // Both operands must dominate the conditional jump, including any
-        // constants that selection will reuse after the join.
-        auto yes = value(choice->getTrueValue());
-        auto no = value(choice->getFalseValue());
+      bool localSelect = (cube || ascendc) && !simplePhase && type->isPointerTy() &&
+                      type->getPointerAddressSpace() >= 2 && type->getPointerAddressSpace() <= 6;
+      bool scalarTy = type->isIntegerTy(1) || type->isIntegerTy(8) || type->isIntegerTy(16) ||
+                      type->isIntegerTy(32) || type->isIntegerTy(64) ||
+                      type->isFloatTy() || type->isHalfTy() || type->isBFloatTy() || type->isDoubleTy();
+      if (scalarTy || gm || checkedSelect || localSelect) {
+        auto yes = type->isIntegerTy(1) ? materializeBool(choice->getTrueValue()) : value(choice->getTrueValue());
+        auto no = type->isIntegerTy(1) ? materializeBool(choice->getFalseValue()) : value(choice->getFalseValue());
         auto dst = fn.temp();
-        if (optimize && (cmp || isa<PHINode>(choice->getCondition()))) {
-          // SEL consumes the current COND. Keep the compare and its
-          // consumer in one allocation group and out of pure CSE.
+        if (optimize && (cmp || !isa<FCmpInst>(choice->getCondition()))) {
           if (cmp) {
             if (emitIntegerCompare(cmp,true)) std::swap(yes,no);
           } else {
-            fn.emit("CMPI",{value(choice->getCondition()),1,0});
+            fn.emit("CMPI",{materializeBool(choice->getCondition()),1,0});
           }
           fn.emit("SEL",{dst,yes,no,3});
           values.emplace(choice,dst);
@@ -1804,47 +2180,48 @@ struct Selector {
         values.emplace(choice,dst);
         return;
       }
-      if (choice->getType()->isIntegerTy(1)) {
-        auto* arm = dyn_cast<ConstantInt>(choice->getTrueValue());
-        auto* other = dyn_cast<ConstantInt>(choice->getFalseValue());
-        bool isOr = arm && arm->isOne() && isa<ICmpInst>(choice->getFalseValue());
-        bool isAnd = other && other->isZero() && isa<ICmpInst>(choice->getTrueValue());
-        require((isOr || isAnd) && isa<ICmpInst>(choice->getCondition()) && !choice->use_empty(),
-                "expected a short-circuit branch");
-        for (auto* user : choice->users()) {
-          auto* br = dyn_cast<BranchInst>(user);
-          require(br && br->isConditional() && br->getCondition()==choice,
-                  "predicate select must feed only branches");
-        }
-        return; // branchIf emits both compares on the paths where needed.
-      }
       return selectAddress(*choice);
     }
     if (optimize && divRem(inst)) return;
     if (inst.getOpcode() == llvm::Instruction::SDiv) return signedOp(inst,"DIV");
     if (inst.getOpcode() == llvm::Instruction::SRem) return signedOp(inst,"REM");
-    if ((inst.getOpcode()==llvm::Instruction::UDiv ||
-         inst.getOpcode()==llvm::Instruction::URem) && inst.getType()->isIntegerTy(32)) {
-      // Every zero-extended u32 is nonnegative in signed i64. Both the
-      // quotient and remainder fit u32, including dividends with bit 31 set.
-      auto dst = fn.temp();
-      fn.emit(inst.getOpcode()==llvm::Instruction::UDiv ? "DIV" : "REM",
-              {dst,extend(inst.getOperand(0),false),extend(inst.getOperand(1),false)});
-      values.emplace(&inst,dst);
-      return;
+    if (inst.getOpcode()==llvm::Instruction::UDiv || inst.getOpcode()==llvm::Instruction::URem) {
+      auto* ty = inst.getType();
+      bool isRem = inst.getOpcode() == llvm::Instruction::URem;
+      if (ty->isIntegerTy(8) || ty->isIntegerTy(16) || ty->isIntegerTy(32) ||
+          (isRem && ty->isIntegerTy(64))) {
+        auto dst = fn.temp();
+        auto x = extend(inst.getOperand(0), false);
+        auto y = extend(inst.getOperand(1), false);
+        std::string op = isRem ? "REM" : "DIV";
+        if (ty->isIntegerTy(64)) fn.emit(op, {dst, x, y, 1});
+        else fn.emit(op, {dst, x, y});
+        if (!ty->isIntegerTy(64) && !ty->isIntegerTy(32))
+          fn.emit("ZEROEXT", {dst, dst, scalarWidth(ty)});
+        values.emplace(&inst, dst);
+        return;
+      }
     }
     if (auto* store = dyn_cast<StoreInst>(&inst)) {
       auto* v = store->getValueOperand();
       auto* ty = v->getType();
       unsigned width = scalarWidth(ty);
+      if (store->getPointerAddressSpace() == 0) {
+        require(store->isSimple(), "unsupported stack store");
+        auto val = ty->isIntegerTy(1) ? materializeBool(v) : value(v);
+        fn.emit("ST_IO", {val, value(store->getPointerOperand()), 0, width});
+        return;
+      }
       bool counter = store->getPointerAddressSpace()==11;
       if (counter) require(!store->isAtomic() && ty->isIntegerTy(32) &&
                            store->getAlign().value()>=4, "invalid mixed counter store");
-      require((store->isSimple() || counter) && !ty->isPointerTy(),
+      require((store->isSimple() || counter || (ascendc && !store->isAtomic())) &&
+              (!ty->isPointerTy() || store->getPointerAddressSpace() == 1),
               "unsupported scalar store");
       if (store->getPointerAddressSpace() == 1) {
         require(store->getAlign().value() >= (1u << width), "unaligned GM store");
-        fn.emit("ST", {value(v),value(store->getPointerOperand()),materialize(0),width});
+        auto val = ty->isIntegerTy(1) ? materializeBool(v) : value(v);
+        fn.emit("ST", {val,value(store->getPointerOperand()),materialize(0),width});
         return;
       }
       auto [base, off] = address(store->getPointerOperand(), 1u << width);
@@ -1854,19 +2231,39 @@ struct Selector {
         scratch.reset();
         fn.emit("STI_IO_B32", {0,base,off,0});
       } else {
-        fn.emit("ST_IO", {value(v),base,off,width});
+        auto val = ty->isIntegerTy(1) ? materializeBool(v) : value(v);
+        fn.emit("ST_IO", {val,base,off,width});
       }
       return;
     }
     auto d = fn.temp();
+    if (auto* slot = dyn_cast<AllocaInst>(&inst)) {
+      uint64_t off = allocaOffsets.at(slot);
+      if (off <= 4095) fn.emit("ADDI", {d, 29, int64_t(off)});
+      else fn.emit("ADD", {d, 29, materialize(off, false)});
+      values.emplace(&inst, d);
+      return;
+    }
     if (auto* load = dyn_cast<LoadInst>(&inst)) {
+      unsigned width = scalarWidth(load->getType());
+      if (load->getPointerAddressSpace() == 0) {
+        require(load->isSimple(), "unsupported stack load");
+        if (auto* slot = dyn_cast<AllocaInst>(load->getPointerOperand())) {
+          const DataLayout& dl = load->getModule()->getDataLayout();
+          require(dl.getTypeStoreSize(load->getType()) <= dl.getTypeAllocSize(slot->getAllocatedType()),
+                  "out-of-bounds stack load");
+        }
+        fn.emit("LD_IO", {d, value(load->getPointerOperand()), 0, width});
+        values.emplace(&inst, d);
+        return;
+      }
       if (load->getPointerAddressSpace()==11)
         require(load->getType()->isIntegerTy(32) && load->getAlign().value()>=4,
                 "invalid mixed counter load");
-      unsigned width = scalarWidth(load->getType());
       bool wideGM = width==3 && load->getPointerAddressSpace()==1;
       bool volatileGM = load->getPointerAddressSpace() == 1 && load->isVolatile() && !load->isAtomic();
-      require((load->isSimple() || volatileGM) && !load->getType()->isPointerTy(),
+      require((load->isSimple() || volatileGM) &&
+              (!load->getType()->isPointerTy() || load->getPointerAddressSpace() == 1),
               "unsupported scalar load");
       if (load->getPointerAddressSpace() == 1) {
         // Some indexed GM tables only guarantee four-byte alignment.
@@ -1897,7 +2294,7 @@ struct Selector {
         fn.emit("LD_IO", {d,base,off,width});
       }
     } else if (auto* gep = dyn_cast<GetElementPtrInst>(&inst)) {
-      if (!cube && gep->getPointerAddressSpace()==2) {
+      if (!ascendc && !cube && gep->getPointerAddressSpace()==2) {
         auto* move = gep->hasOneUse() ? dyn_cast<CallInst>(*gep->user_begin()) : nullptr;
         auto* shift = gep->getNumIndices()==1 ? dyn_cast<BinaryOperator>(gep->getOperand(1)) : nullptr;
         auto* lane = shift ? dyn_cast<CallInst>(shift->getOperand(0)) : nullptr;
@@ -1914,22 +2311,82 @@ struct Selector {
         values.emplace(&inst,d);
         return;
       }
-      bool dynamicUB = !cube && gep->getPointerAddressSpace()==6 && proveUBIndex(*gep,1,1);
+      bool dynamicUB = !cube && gep->getPointerAddressSpace()==6 && (ascendc || proveUBIndex(*gep,1,1));
       if (!cube && gep->getPointerAddressSpace()==6 && !dynamicUB) {
         checkUBIndex(*gep,1,1);
         fn.emit("ADD",{d,materialize(ub(gep->getPointerOperand())),value(gep->getOperand(1))});
         values.emplace(&inst,d);
         return;
       }
-      if (cube && gep->getPointerAddressSpace()==2) {
+      if (!ascendc && cube && gep->getPointerAddressSpace()==2 &&
+          llvm::any_of(gep->users(), [](const User* u) {
+            auto* c = dyn_cast<CallInst>(u);
+            if (!c || !c->getCalledFunction()) return false;
+            auto op = cubeOp(c->getCalledFunction()->getName());
+            return op == CubeOp::ND2NZ16 || op == CubeOp::ND2NZ8;
+          })) {
         checkL1Row(*gep);
         fn.emit("ADD", {d,value(gep->getPointerOperand()),value(gep->getOperand(1))});
         values.emplace(&inst,d);
         return;
       }
+      bool generalGep = gep->getPointerAddressSpace() == 0 ||
+                        ((gep->getPointerAddressSpace() == 1 ||
+                          (ascendc && (gep->getPointerAddressSpace() == 6 ||
+                                       gep->getPointerAddressSpace() == 2 ||
+                                       (cube && gep->getPointerAddressSpace() >= 2 &&
+                                        gep->getPointerAddressSpace() <= 5)))) &&
+                         (gep->getNumIndices() != 1 ||
+                          gep->getSourceElementType()->isPointerTy() ||
+                          gep->getSourceElementType()->isAggregateType()));
+      if (generalGep) {
+        const DataLayout& dl = gep->getModule()->getDataLayout();
+        Operand cur = value(gep->getPointerOperand());
+        int64_t constOff = 0;
+        bool copied = false;
+        for (auto gti = gep_type_begin(*gep), gte = gep_type_end(*gep); gti != gte; ++gti) {
+          Value* idx = gti.getOperand();
+          if (StructType* st = gti.getStructTypeOrNull()) {
+            unsigned field = cast<ConstantInt>(idx)->getZExtValue();
+            constOff += int64_t(dl.getStructLayout(st)->getElementOffset(field));
+            continue;
+          }
+          uint64_t elemSize = dl.getTypeAllocSize(gti.getIndexedType());
+          if (auto* c = dyn_cast<ConstantInt>(idx)) {
+            constOff += c->getSExtValue() * int64_t(elemSize);
+            continue;
+          }
+          if (!elemSize) continue;
+          auto step = fn.temp();
+          if (idx->getType()->isIntegerTy(64)) fn.emit("ADDI", {step, value(idx), 0});
+          else fn.emit("SIGNEXT", {step, value(idx), scalarWidth(idx->getType())});
+          if (elemSize > 1) {
+            if ((elemSize & (elemSize - 1)) == 0)
+              fn.emit("SHLI", {step, int64_t(__builtin_ctzll(elemSize)), 3});
+            else if (elemSize <= 2047)
+              fn.emit("MULI", {step, step, int64_t(elemSize)});
+            else
+              fn.emit("MUL", {step, step, materialize(elemSize)});
+          }
+          auto next = fn.temp();
+          fn.emit("ADD", {next, cur, step});
+          cur = next;
+          copied = true;
+        }
+        if (constOff > 0 && constOff <= 4095) fn.emit("ADDI", {d, cur, constOff});
+        else if (constOff < 0 && -constOff <= 4095) fn.emit("SUBI", {d, cur, -constOff});
+        else if (constOff != 0) fn.emit("ADD", {d, cur, materialize(uint64_t(constOff))});
+        else if (copied) d = cur;
+        else fn.emit("ADDI", {d, cur, 0});
+        values.emplace(&inst, d);
+        return;
+      }
       require(gep->getNumIndices()==1, "expected a single integer GM index");
       auto* idx = gep->getOperand(1);
-      require((dynamicUB || gep->getPointerAddressSpace() == 1) &&
+      bool cubeLocalGep = (cube && ((gep->getPointerAddressSpace() >= 2 && gep->getPointerAddressSpace() <= 5) ||
+                                    (ascendc && gep->getPointerAddressSpace() == 6))) ||
+                          (ascendc && gep->getPointerAddressSpace() == 2);
+      require((dynamicUB || cubeLocalGep || gep->getPointerAddressSpace() == 1) &&
               (idx->getType()->isIntegerTy(32) || idx->getType()->isIntegerTy(64)),
               "expected a single integer GM index");
       Type* t = gep->getSourceElementType();
@@ -1938,6 +2395,11 @@ struct Selector {
               "unsupported GM element type");
       unsigned bytes = t->getScalarSizeInBits()/8;
       unsigned shift = bytes == 8 ? 3 : bytes == 4 ? 2 : bytes == 2 ? 1 : 0;
+      if (optimize && !shift && idx->getType()->isIntegerTy(64) &&
+          isa<ConstantPointerNull>(gep->getPointerOperand())) {
+        values.emplace(&inst, value(idx));
+        return;
+      }
       auto base = value(gep->getPointerOperand());
       if (auto* c = dyn_cast<ConstantInt>(idx)) {
         uint64_t delta = uint64_t(c->getSExtValue()) << shift;
@@ -1955,70 +2417,224 @@ struct Selector {
     } else if (auto* cast = dyn_cast<CastInst>(&inst)) {
       if (isa<BitCastInst>(cast) &&
           ((cast->getSrcTy()->isIntegerTy(32) && cast->getDestTy()->isFloatTy()) ||
-           (cast->getSrcTy()->isFloatTy() && cast->getDestTy()->isIntegerTy(32)))) {
+           (cast->getSrcTy()->isFloatTy() && cast->getDestTy()->isIntegerTy(32)) ||
+           (cast->getSrcTy()->isIntegerTy(16) && (cast->getDestTy()->isHalfTy() || cast->getDestTy()->isBFloatTy())) ||
+           ((cast->getSrcTy()->isHalfTy() || cast->getSrcTy()->isBFloatTy()) && cast->getDestTy()->isIntegerTy(16)) ||
+           (cast->getSrcTy()->isIntegerTy(64) && cast->getDestTy()->isDoubleTy()) ||
+           (cast->getSrcTy()->isDoubleTy() && cast->getDestTy()->isIntegerTy(64)))) {
         values.emplace(&inst,value(cast->getOperand(0)));
         return;
+      }
+      if (auto* p2i = dyn_cast<PtrToIntInst>(cast)) {
+        unsigned space = p2i->getPointerAddressSpace();
+        if (space == 0 || space == 1 || space == 2 || space == 3 || space == 4 || space == 5 || space == 6) {
+          auto src = value(p2i->getOperand(0));
+          if (p2i->getDestTy()->isIntegerTy(64)) values.emplace(&inst, src);
+          else {
+            fn.emit("ZEROEXT", {d, src, scalarWidth(p2i->getDestTy())});
+            values.emplace(&inst, d);
+          }
+          return;
+        }
       }
       if (auto* ptr = dyn_cast<IntToPtrInst>(cast); ptr && ptr->getAddressSpace()==11) {
         require(mixedCounter(*ptr), "unproven mixed counter address");
         values.emplace(&inst,value(ptr->getOperand(0)));
         return;
       }
-      if (cube && isa<IntToPtrInst>(cast)) {
-        if (!validCubeTileCast(*llvm::cast<IntToPtrInst>(cast))) {
-          std::string detail;
-          raw_string_ostream os(detail);
-          cast->print(os);
-          require(false, "unproven Cube tile address " + os.str());
-        }
-        values.emplace(&inst,value(cast->getOperand(0)));
+      if (auto* ptr = dyn_cast<IntToPtrInst>(cast); ptr &&
+          (ptr->getAddressSpace()==0 || ptr->getAddressSpace()==1)) {
+        values.emplace(&inst, extend(ptr->getOperand(0), false));
         return;
       }
-      if (isa<SIToFPInst>(cast) && cast->getSrcTy()->isIntegerTy(32) &&
-          cast->getDestTy()->isFloatTy()) {
+      if (cube && isa<IntToPtrInst>(cast)) {
+        auto* ptr = llvm::cast<IntToPtrInst>(cast);
+        unsigned space = ptr->getAddressSpace();
+        require(space >= 2 && space <= 5 && ptr->getSrcTy()->isIntegerTy(64),
+                "unproven Cube tile address");
+        if (!ascendc && mixedEntry && (space == 2 || space == 5) &&
+            (isa<PHINode>(ptr->getOperand(0)) || isa<SelectInst>(ptr->getOperand(0)))) {
+          if (!validCubeTileCast(*ptr)) {
+            std::string detail;
+            raw_string_ostream os(detail);
+            cast->print(os);
+            require(false, "unproven Cube tile address " + os.str());
+          }
+        }
+        values.emplace(&inst,value(ptr->getOperand(0)));
+        return;
+      }
+      if (isa<SIToFPInst>(cast) && cast->getDestTy()->isFloatTy() &&
+          (cast->getSrcTy()->isIntegerTy(8) || cast->getSrcTy()->isIntegerTy(16) ||
+           cast->getSrcTy()->isIntegerTy(32))) {
         // CONV.s322f32 on dav-c310, e.g. 0x021a4585 for X13, X4.
-        fn.emit("CONV",{d,value(cast->getOperand(0)),5});
+        auto src = cast->getSrcTy()->isIntegerTy(32) ? value(cast->getOperand(0))
+                                                     : extend(cast->getOperand(0), true);
+        fn.emit("CONV",{d,src,5});
         values.emplace(&inst,d);
+        return;
+      }
+      if (isa<UIToFPInst>(cast) && cast->getDestTy()->isFloatTy() &&
+          (cast->getSrcTy()->isIntegerTy(8) || cast->getSrcTy()->isIntegerTy(16) ||
+           cast->getSrcTy()->isIntegerTy(32))) {
+        auto src = extend(cast->getOperand(0), false);
+        if (!cast->getSrcTy()->isIntegerTy(32)) {
+          fn.emit("CONV", {d, src, 5});
+        } else {
+          // Exact IEEE-754 u32 -> f32 via s322f32:
+          // if u < 2^31: s322f32(u); else: s322f32((u >> 1) | (u & 1)) * 2.0f.
+          auto hi = fn.temp(), lo = fn.temp(), half = fn.temp();
+          auto isLarge = nextLabel++, done = nextLabel++;
+          fn.emit("CMP", {src, materialize(0x80000000ULL), 4, 1}); // UGE
+          fn.jump(isLarge, true);
+          fn.emit("CONV", {d, src, 5});
+          fn.jump(done, false);
+          fn.label(isLarge);
+          fn.emit("ADDI", {hi, src, 0});
+          fn.emit("SHRI", {hi, 1, 1});
+          fn.emit("AND", {lo, src, materialize(1)});
+          fn.emit("OR", {hi, hi, lo});
+          fn.emit("CONV", {half, hi, 5});
+          fn.emit("ADD", {d, half, half, 2});
+          fn.label(done);
+        }
+        values.emplace(&inst, d);
+        return;
+      }
+      if (isa<FPToSIInst>(cast) && cast->getSrcTy()->isFloatTy() &&
+          (cast->getDestTy()->isIntegerTy(8) || cast->getDestTy()->isIntegerTy(16) ||
+           cast->getDestTy()->isIntegerTy(32))) {
+        // CONV.f322s32z on dav-c310, e.g. 0x021ce583 for X14, X14.
+        fn.emit("CONV",{d,value(cast->getOperand(0)),3});
+        fn.emit("ZEROEXT",{d,d,scalarWidth(cast->getDestTy())});
+        values.emplace(&inst,d);
+        return;
+      }
+      if (isa<FPToUIInst>(cast) && cast->getSrcTy()->isFloatTy() &&
+          (cast->getDestTy()->isIntegerTy(8) || cast->getDestTy()->isIntegerTy(16) ||
+           cast->getDestTy()->isIntegerTy(32))) {
+        auto src = value(cast->getOperand(0));
+        if (!cast->getDestTy()->isIntegerTy(32)) {
+          fn.emit("CONV", {d, src, 3});
+          fn.emit("ZEROEXT", {d, d, scalarWidth(cast->getDestTy())});
+        } else {
+          // Exact IEEE-754 f32 -> u32 via f322s32z:
+          // if x >= 2^31 (0x4f000000): f322s32z(x - 2^31) | 0x80000000; else: f322s32z(x).
+          auto adj = fn.temp();
+          auto isLarge = nextLabel++, done = nextLabel++;
+          auto two31 = materialize(0x4f000000ULL);
+          fn.emit("CMP", {src, two31, 4, 2}); // FCMP_OGE
+          fn.jump(isLarge, true);
+          fn.emit("CONV", {d, src, 3});
+          fn.emit("ZEROEXT", {d, d, 2});
+          fn.jump(done, false);
+          fn.label(isLarge);
+          fn.emit("SUB", {adj, src, two31, 2});
+          fn.emit("CONV", {d, adj, 3});
+          fn.emit("OR", {d, d, materialize(0x80000000ULL)});
+          fn.emit("ZEROEXT", {d, d, 2});
+          fn.label(done);
+        }
+        values.emplace(&inst, d);
         return;
       }
       bool trunc = isa<TruncInst>(cast);
       if (trunc && cast->getDestTy()->isIntegerTy(1)) {
-        require(llvm::all_of(cast->users(),[&](auto* u) {
-          if (isa<BranchInst>(u)) return true;
-          auto* sel=dyn_cast<SelectInst>(u);
-          return sel && sel->getCondition()==cast && alternatingSelect(sel);
-        }), "unsupported low-bit predicate");
+        for (const User* u : cast->users()) {
+          if (auto* sel = dyn_cast<SelectInst>(u); sel && sel->getCondition() == cast && !alternatingSelect(sel)) {
+            for (const User* su : sel->users()) {
+              if (auto* c = dyn_cast<CallInst>(su); c && c->getCalledFunction()) {
+                auto n = c->getCalledFunction()->getName();
+                require(n != "llvm.hivm.SET.FLAG.REG" && n != "llvm.hivm.WAIT.FLAG.REG",
+                        "unsupported low-bit predicate");
+              }
+            }
+          }
+        }
         fn.emit("AND",{d,value(cast->getOperand(0)),materialize(1)});
         values.emplace(&inst,d);
         return;
       }
-      if (isa<ZExtInst>(cast) && cast->getSrcTy()->isIntegerTy(16) &&
-          cast->getDestTy()->isIntegerTy(64)) {
-        fn.emit("ZEROEXT", {d,value(cast->getOperand(0)),1});
-        values.emplace(&inst,d);
+      if (isa<ZExtInst>(cast) && cast->getSrcTy()->isIntegerTy(1)) {
+        values.emplace(&inst, materializeBool(cast->getOperand(0)));
         return;
       }
-      if (trunc && cast->getSrcTy()->isIntegerTy(64) && cast->getDestTy()->isIntegerTy(16)) {
-        fn.emit("ZEROEXT", {d,value(cast->getOperand(0)),1});
-        values.emplace(&inst,d);
+      if (isa<SExtInst>(cast) && cast->getSrcTy()->isIntegerTy(1)) {
+        fn.emit("NEG", {d, materializeBool(cast->getOperand(0))});
+        if (!cast->getDestTy()->isIntegerTy(64))
+          fn.emit("ZEROEXT", {d, d, scalarWidth(cast->getDestTy())});
+        values.emplace(&inst, d);
         return;
       }
-      require((trunc || isa<SExtInst>(cast) || isa<ZExtInst>(cast)) &&
-              cast->getSrcTy()->isIntegerTy(trunc ? 64 : 32) &&
-              cast->getDestTy()->isIntegerTy(trunc ? 32 : 64), "unsupported scalar cast");
-      if (isa<ZExtInst>(cast) && boundedStreamCount(cast->getOperand(0))) {
-        values.emplace(&inst,value(cast->getOperand(0)));
+      if (isa<ZExtInst>(cast) && cast->getSrcTy()->isIntegerTy() && cast->getDestTy()->isIntegerTy()) {
+        if (cast->getSrcTy()->isIntegerTy(32) && cast->getDestTy()->isIntegerTy(64) &&
+            boundedStreamCount(cast->getOperand(0))) {
+          values.emplace(&inst, value(cast->getOperand(0)));
+          return;
+        }
+        fn.emit("ZEROEXT", {d, value(cast->getOperand(0)), scalarWidth(cast->getSrcTy())});
+        values.emplace(&inst, d);
         return;
       }
-      fn.emit(isa<SExtInst>(cast) ? "SIGNEXT" : "ZEROEXT", {d,value(cast->getOperand(0)),2});
+      if (isa<SExtInst>(cast) && cast->getSrcTy()->isIntegerTy() && cast->getDestTy()->isIntegerTy()) {
+        fn.emit("SIGNEXT", {d, value(cast->getOperand(0)), scalarWidth(cast->getSrcTy())});
+        if (!cast->getDestTy()->isIntegerTy(64))
+          fn.emit("ZEROEXT", {d, d, scalarWidth(cast->getDestTy())});
+        values.emplace(&inst, d);
+        return;
+      }
+      if (trunc && cast->getSrcTy()->isIntegerTy() && cast->getDestTy()->isIntegerTy()) {
+        fn.emit("ZEROEXT", {d, value(cast->getOperand(0)), scalarWidth(cast->getDestTy())});
+        values.emplace(&inst, d);
+        return;
+      }
+      require(false, "unsupported scalar cast");
+    } else if (auto* uop = dyn_cast<UnaryOperator>(&inst)) {
+      require(uop->getOpcode() == llvm::Instruction::FNeg, "unsupported unary instruction");
+      Type* t = uop->getType();
+      uint64_t signBit = t->isFloatTy() ? 0x80000000ULL :
+                         t->isDoubleTy() ? 0x8000000000000000ULL :
+                         (t->isHalfTy() || t->isBFloatTy()) ? 0x8000ULL : 0;
+      require(signBit != 0, "unsupported fneg type");
+      fn.emit("XOR", {d, value(uop->getOperand(0)), materialize(signBit)});
     } else if (auto* op = dyn_cast<BinaryOperator>(&inst)) {
       if (rebuildPhase(op)) return;
-      if (op->getType()->isIntegerTy(64) || op->getType()->isIntegerTy(32)) {
+      if (op->getType()->isIntegerTy(1)) {
+        if (optimize && op->getOpcode() == llvm::Instruction::Xor) {
+          const Value* a = op->getOperand(0);
+          const Value* b = op->getOperand(1);
+          if (isa<ConstantInt>(a)) std::swap(a, b);
+          if (auto* c = dyn_cast<ConstantInt>(b); c && c->isOne()) {
+            if (auto mb = matchMaskedBitCmp(a)) {
+              auto bit = value(mb->first);
+              if (mb->second) {
+                values.emplace(&inst, bit);
+                return;
+              }
+              fn.emit("XOR", {d, bit, materialize(1)});
+              values.emplace(&inst, d);
+              return;
+            }
+          }
+        }
+        auto x = materializeBool(op->getOperand(0));
+        auto y = materializeBool(op->getOperand(1));
+        if (op->getOpcode() == llvm::Instruction::And) fn.emit("AND", {d, x, y});
+        else if (op->getOpcode() == llvm::Instruction::Or) fn.emit("OR", {d, x, y});
+        else if (op->getOpcode() == llvm::Instruction::Xor) fn.emit("XOR", {d, x, y});
+        else require(false, "unsupported i1 arithmetic");
+        values.emplace(&inst, d);
+        return;
+      }
+      if (op->getType()->isIntegerTy(64) || op->getType()->isIntegerTy(32) ||
+          op->getType()->isIntegerTy(16) || op->getType()->isIntegerTy(8)) {
         static const std::map<unsigned,std::string> alu = {
             {llvm::Instruction::Add,"ADD"}, {llvm::Instruction::Sub,"SUB"},
             {llvm::Instruction::Mul,"MUL"}, {llvm::Instruction::And,"AND"},
             {llvm::Instruction::Or,"OR"}, {llvm::Instruction::Xor,"XOR"}};
-        bool narrow = op->getType()->isIntegerTy(32);
+        bool narrow = !op->getType()->isIntegerTy(64);
+        unsigned narrowWidth = narrow ? scalarWidth(op->getType()) : 3;
+        unsigned bitWidth = op->getType()->getIntegerBitWidth();
         auto x = value(op->getOperand(0));
         auto* y = op->getOperand(1);
         if (boundedStreamCount(op) && op->getOpcode()==llvm::Instruction::And &&
@@ -2036,7 +2652,7 @@ struct Selector {
         if (op->isShift()) {
           bool left = op->getOpcode() == llvm::Instruction::Shl;
           bool sign = op->getOpcode() == llvm::Instruction::AShr;
-          if (narrow) fn.emit(sign ? "SIGNEXT" : "ZEROEXT", {d,x,2});
+          if (narrow) fn.emit(sign ? "SIGNEXT" : "ZEROEXT", {d,x,narrowWidth});
           else {
             // A fresh SPR read has a private register. Reuse it only if
             // every visit to this shift executes the read first.
@@ -2050,7 +2666,7 @@ struct Selector {
           }
           int mode = left ? 3 : sign ? 0 : 1;
           if (auto* c = dyn_cast<ConstantInt>(y)) {
-            require(c->getZExtValue() < (narrow ? 32u : 64u), "shift out of range");
+            require(c->getZExtValue() < bitWidth, "shift out of range");
             fn.emit(left ? "SHLI" : "SHRI", {d,int64_t(c->getZExtValue()),mode});
           } else fn.emit(left ? "SHL" : "SHR", {d,value(y),mode});
         } else {
@@ -2072,7 +2688,7 @@ struct Selector {
           else fn.emit(alu.at(op->getOpcode()), {d,x,value(y)});
         }
         if (narrow && !(op->getOpcode()==llvm::Instruction::And && boundedStreamCount(&inst)))
-          fn.emit("ZEROEXT", {d,d,2});
+          fn.emit("ZEROEXT", {d,d,narrowWidth});
         values.emplace(&inst, d);
         return;
       }
@@ -2095,6 +2711,14 @@ struct Selector {
 
   Operand extend(const Value* x, bool sign) {
     Type* t = x->getType();
+    if (t->isPointerTy()) return value(x);
+    if (t->isIntegerTy(1)) {
+      auto r = materializeBool(x);
+      if (!sign) return r;
+      auto d = fn.temp();
+      fn.emit("NEG", {d, r});
+      return d;
+    }
     require(t->isIntegerTy(8) || t->isIntegerTy(16) || t->isIntegerTy(32) || t->isIntegerTy(64),
             "expected a native integer width");
     if (t->isIntegerTy(64)) return value(x);
@@ -2164,7 +2788,8 @@ struct Selector {
 
   // Materialize the compare at each use. COND is shared with vector launches.
   void branchIf(const Value* v, bool outcome, unsigned label) {
-    if ((isa<PHINode>(v) || isa<TruncInst>(v)) && v->getType()->isIntegerTy(1)) {
+    if (v->getType()->isIntegerTy(1) &&
+        (isa<PHINode>(v) || isa<TruncInst>(v) || values.count(v))) {
       fn.emit("CMPI",{value(v),int64_t(outcome),0});
       fn.jump(label,true);
       return;
@@ -2235,7 +2860,7 @@ struct Selector {
 
   void checkEdge(const BasicBlock* dst) {
     State state{events,pending};
-    if (arrivals.emplace(dst,state).first->second != state) {
+    if (arrivals.emplace(dst,state).first->second != state && !ascendc) {
       std::string detail;
       raw_string_ostream os(detail);
       dst->printAsOperand(os,false);
@@ -2330,6 +2955,56 @@ struct Selector {
     if (miss!=src->getNextNode()) fn.jump(labels.at(miss),false);
   }
 
+  bool canHoistBranchPhis(const BranchInst& br, const BasicBlock* first, const BasicBlock* second) const {
+    auto* src = br.getParent();
+    SmallPtrSet<const Value*, 8> phiSet;
+    for (auto& phi : first->phis()) {
+      if (counterPairs.count(&phi) || upperCounters.count(&phi)) return false;
+      auto* inc = phi.getIncomingValueForBlock(src);
+      if (isa<CmpInst>(inc)) return false;
+      phiSet.insert(&phi);
+    }
+    if (phiSet.empty()) return false;
+    // Condition must not read any PHI that copyPhis will overwrite.
+    SmallVector<const Value*, 8> condWork{br.getCondition()};
+    SmallPtrSet<const Value*, 16> condSeen;
+    while (!condWork.empty()) {
+      auto* v = condWork.pop_back_val();
+      if (!condSeen.insert(v).second) continue;
+      if (phiSet.count(v)) return false;
+      if (auto* cmp = dyn_cast<CmpInst>(v)) {
+        condWork.push_back(cmp->getOperand(0));
+        condWork.push_back(cmp->getOperand(1));
+      } else if (auto* bop = dyn_cast<BinaryOperator>(v); bop && bop->getType()->isIntegerTy(1)) {
+        condWork.push_back(bop->getOperand(0));
+        condWork.push_back(bop->getOperand(1));
+      } else if (auto* sel = dyn_cast<SelectInst>(v); sel && sel->getType()->isIntegerTy(1)) {
+        condWork.push_back(sel->getCondition());
+        condWork.push_back(sel->getTrueValue());
+        condWork.push_back(sel->getFalseValue());
+      }
+    }
+    // No overwritten PHI may be used on any path starting from second before re-entering first.
+    SmallPtrSet<const BasicBlock*, 16> afterExit;
+    SmallVector<const BasicBlock*, 16> bbWork{second};
+    while (!bbWork.empty()) {
+      auto* b = bbWork.pop_back_val();
+      if (b == first || !afterExit.insert(b).second) continue;
+      for (auto* s : successors(b)) bbWork.push_back(s);
+    }
+    for (auto& phi : first->phis()) {
+      for (const Use& u : phi.uses()) {
+        auto* user = cast<llvm::Instruction>(u.getUser());
+        if (auto* userPhi = dyn_cast<PHINode>(user)) {
+          if (afterExit.count(userPhi->getIncomingBlock(u))) return false;
+        } else if (afterExit.count(user->getParent())) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   void branch(const BranchInst& br) {
     auto* src = br.getParent();
     auto* next = src->getNextNode();
@@ -2340,7 +3015,7 @@ struct Selector {
       if (first != next) fn.jump(labels.at(first),false);
       return;
     }
-    if (predicateJoin(br.getCondition())) {
+    if (isBranchOnlyPredicateJoin(br.getCondition())) {
       SmallPtrSet<const Value*,16> visited;
       SmallVector<const Value*,16> work{br.getCondition()};
       while (!work.empty()) {
@@ -2366,6 +3041,26 @@ struct Selector {
     if (first == next) { std::swap(first,second); take = false; }
     if (first->phis().empty()) {
       branchIf(br.getCondition(),take,labels.at(first));
+    } else if (ascendc && optimize && second == next && second->phis().empty() && first != second &&
+               canHoistBranchPhis(br, first, second)) {
+      copyPhis(src, first);
+      // Temporarily map copied incoming values to their PHI registers so
+      // branchIf reads the PHI register, letting copy coalescing fold the copy.
+      SmallVector<std::pair<const Value*, Operand>, 4> savedVals;
+      for (auto& phi : first->phis()) {
+        auto* inc = phi.getIncomingValueForBlock(src);
+        if (inc == &phi || !values.count(inc)) continue;
+        // Only alias if inc is not itself one of first's overwritten PHIs.
+        bool isOtherPhi = false;
+        for (auto& other : first->phis())
+          if (&other == inc) { isOtherPhi = true; break; }
+        if (isOtherPhi) continue;
+        savedVals.emplace_back(inc, values.at(inc));
+        values.at(inc) = values.at(&phi);
+      }
+      branchIf(br.getCondition(), take, labels.at(first));
+      for (auto& [k, v] : savedVals) values.at(k) = v;
+      return;
     } else {
       unsigned skip = nextLabel++;
       branchIf(br.getCondition(),!take,skip);
@@ -2383,43 +3078,55 @@ struct Selector {
     auto* ty = phi.getType();
     if (ty->isIntegerTy(1)) {
       for (Value* v : phi.incoming_values())
-        require(isa<ConstantInt,PHINode,CmpInst>(v),"unproven boolean PHI");
+        require(!isa<UndefValue>(v),"unproven boolean PHI");
       return;
     }
-    if (!ty->isPointerTy() || ty->getPointerAddressSpace()==1) {
+    if (!ty->isPointerTy() || ty->getPointerAddressSpace()==1 || ty->getPointerAddressSpace()==0) {
       abi(ty);
       return;
     }
-    require(mixedEntry && !phi.use_empty() && phi.getNumIncomingValues()==2 &&
-            phi.getIncomingBlock(0)!=phi.getIncomingBlock(1), "unsupported local PHI");
     unsigned space = ty->getPointerAddressSpace();
-    if (!cube && space==6) {
-      auto choice = ubChoice(&phi);
-      require((choice.first | choice.second)%32==0,"unaligned UB PHI");
-      for (auto* user : phi.users()) {
-        auto* call = dyn_cast<CallInst>(user);
-        require(call && call->getCalledFunction() && !call->hasOperandBundles() &&
-                (call->getCallingConv()==999 ||
-                 call->getCalledFunction()->getName()=="llvm.hivm.MOV.UB.TO.UB.v310"),
-                "unsupported UB PHI consumer");
+    require(space==2 || space==3 || space==4 || space==5 || space==6, "unsupported local PHI space");
+    // Preserve strict mixedEntry UB/L1 PHI validation for 2-incoming constant PHIs.
+    if (!ascendc && mixedEntry && !phi.use_empty() && phi.getNumIncomingValues()==2 &&
+        phi.getIncomingBlock(0)!=phi.getIncomingBlock(1)) {
+      if (!cube && space==6) {
+        auto choice = ubChoice(&phi);
+        require((choice.first | choice.second)%32==0,"unaligned UB PHI");
+        for (auto* user : phi.users()) {
+          auto* call = dyn_cast<CallInst>(user);
+          require(call && call->getCalledFunction() && !call->hasOperandBundles() &&
+                  (call->getCallingConv()==999 ||
+                   call->getCalledFunction()->getName()=="llvm.hivm.MOV.UB.TO.UB.v310"),
+                  "unsupported UB PHI consumer");
+        }
+        return;
       }
-      return;
-    }
-    require(cube && space==2,"unsupported local PHI space");
-    for (auto* user : phi.users()) {
-      auto* call = dyn_cast<CallInst>(user);
-      require(call && call->getCalledFunction() && call->arg_size()==5 &&
-              cubeOp(call->getCalledFunction()->getName())==CubeOp::LoadA16 &&
-              call->getArgOperand(1)==&phi && literal(call->getArgOperand(4))==1,
-              "expected transposed L1 PHI tile");
-      // Packed square of 16x16 tiles, with matching source/dest strides.
-      auto shape = literal(call->getArgOperand(2));
-      auto n = (shape >> 32) & 255;
-      require((n==2 || n==4) && shape==((n | (n<<8))<<32) &&
-              literal(call->getArgOperand(3))==(n | (n<<16)), "unproven L1 PHI shape");
-      for (Value* arm : phi.incoming_values()) {
-        auto base = literal(arm);
-        require(base%32==0 && base<=512*1024-n*n*512,"invalid L1 PHI tile range");
+      if (cube && space==2) {
+        bool allLoadA16 = true;
+        for (auto* user : phi.users()) {
+          auto* call = dyn_cast<CallInst>(user);
+          if (!call || !call->getCalledFunction() || call->arg_size()!=5 ||
+              cubeOp(call->getCalledFunction()->getName())!=CubeOp::LoadA16 ||
+              call->getArgOperand(1)!=&phi || literal(call->getArgOperand(4))!=1) {
+            allLoadA16 = false;
+            break;
+          }
+        }
+        if (allLoadA16) {
+          for (auto* user : phi.users()) {
+            auto* call = cast<CallInst>(user);
+            auto shape = literal(call->getArgOperand(2));
+            auto n = (shape >> 32) & 255;
+            require((n==2 || n==4) && shape==((n | (n<<8))<<32) &&
+                    literal(call->getArgOperand(3))==(n | (n<<16)), "unproven L1 PHI shape");
+            for (Value* arm : phi.incoming_values()) {
+              auto base = literal(arm);
+              require(base%32==0 && base<=512*1024-n*n*512,"invalid L1 PHI tile range");
+            }
+          }
+          return;
+        }
       }
     }
   }
@@ -2468,7 +3175,8 @@ struct Selector {
         values.emplace(&phi,fn.temp());
       }
     }
-    std::set<const BasicBlock*> loops;
+    std::map<const BasicBlock*, unsigned> loopDepth;
+    unsigned maxLoopDepth = 0;
     if (optimize && allowHoist && entry.size()>1) {
       DominatorTree dt(*const_cast<Function*>(&entry));
       for (auto& latch : entry) {
@@ -2482,7 +3190,7 @@ struct Selector {
             auto* b = todo.back();
             todo.pop_back();
             if (!seen.insert(b).second) continue;
-            loops.insert(b);
+            maxLoopDepth = std::max(maxLoopDepth, ++loopDepth[b]);
             if (b != head)
               for (auto* pred : predecessors(b)) todo.push_back(pred);
           }
@@ -2496,7 +3204,8 @@ struct Selector {
         if (&block==unrolledThrough) unrolledThrough=nullptr;
         continue;
       }
-      inLoop = loops.count(&block);
+      unsigned depth = loopDepth.count(&block) ? loopDepth.at(&block) : 0;
+      inLoop = depth >= (cube && maxLoopDepth > 1 ? 2u : 1u);
       require(arrivals.count(&block), "expected reachable blocks in forward layout");
       std::tie(events,pending) = arrivals.at(&block);
       constants.clear();
@@ -2568,14 +3277,62 @@ struct Selector {
     std::vector<std::string> types;
     for (auto& arg : entry.args()) types.push_back(abi(arg.getType()));
     auto offsets = argumentOffsets(types);
-    fn.emit("MOV_SPR2X", {0,4});
-    fn.emit("MOVK", {0,0,3});
-    // Issue the length load first and fetch the adjacent GM pointers as
-    // a pair. No ABI padding is read. Keep general entry layouts unchanged.
+    uint64_t frameEnd = 0;
+    for (unsigned i = 0; i < types.size(); ++i) {
+      uint64_t sz = (types[i] == "ptr" || types[i] == "i64" || types[i] == "double") ? 8 : 4;
+      frameEnd = std::max(frameEnd, uint64_t(offsets[i]) + sz);
+    }
     bool streamFrame = streamMode==StreamMode::Prefetch && standaloneStream && standaloneStream->second.size()==3 &&
         std::holds_alternative<const Value*>(standaloneStream->second[1]) &&
         types==std::vector<std::string>{"ptr","ptr","i32"} &&
         offsets[0]==0 && offsets[1]==8 && offsets[2]==16;
+    fn.emit("MOV_SPR2X", {0,4});
+    fn.emit("MOVK", {0,0,3});
+    if (optimize && ascendc && frameEnd > 0 && !streamFrame) {
+      fn.emit("DC_PRELOADI", {0, 0});
+      if (frameEnd > 64) fn.emit("DC_PRELOADI", {0, 64});
+    }
+    {
+      const DataLayout& dl = entry.getParent()->getDataLayout();
+      uint64_t stackBytes = 0;
+      for (auto& bb : entry) {
+        for (auto& inst : bb) {
+          auto* slot = dyn_cast<AllocaInst>(&inst);
+          if (!slot) continue;
+          require(slot->isStaticAlloca() && !slot->isArrayAllocation(),
+                  "unsupported dynamic alloca");
+          uint64_t align = std::max<uint64_t>(8, slot->getAlign().value());
+          stackBytes = (stackBytes + align - 1) & ~(align - 1);
+          allocaOffsets.emplace(slot, stackBytes);
+          stackBytes += dl.getTypeAllocSize(slot->getAllocatedType());
+        }
+      }
+      stackFrameSize = (stackBytes + 31) & ~uint64_t(31);
+      if (stackFrameSize) {
+        // Initialize per-core scalar stack pointer X29 per dav-c310 ABI:
+        // X29 = (0x100000 - frame) + SYS_VA_BASE + ((COREID & 0x7fff) + 1) * (((PARA_BASE >> 52) + 2) << 14)
+        require(stackFrameSize <= 0x100000, "stack frame exceeds 1MB");
+        uint64_t baseOff = 0x100000 - stackFrameSize;
+        fn.emit("MOVI", {29, int64_t(baseOff & 65535)});
+        fn.emit("MOVK", {29, int64_t((baseOff >> 16) & 65535), 1});
+        auto sys = fn.temp(), para = fn.temp(), cid = fn.temp(), mask = fn.temp(), prod = fn.temp();
+        fn.emit("MOV_SPR2X", {sys, 67});   // SYS_VA_BASE
+        fn.emit("MOV_SPR2X", {para, 4});   // PARA_BASE
+        fn.emit("ADD", {29, 29, sys});
+        fn.emit("MOV_SPR2X", {cid, 16});   // COREID
+        fn.emit("MOVI", {mask, 32767});
+        fn.emit("SHRI", {para, 52, 1});
+        fn.emit("AND", {cid, cid, mask});
+        fn.emit("ADDI", {para, para, 2});
+        fn.emit("SHLI", {para, 14, 3});
+        fn.emit("ADDI", {cid, cid, 1});
+        fn.emit("MUL", {prod, cid, para});
+        fn.emit("ADD", {29, 29, prod});
+        ++fn.group;
+      }
+    }
+    // Issue the length load first and fetch the adjacent GM pointers as
+    // a pair. No ABI padding is read. Keep general entry layouts unchanged.
     if (streamFrame) {
       auto x=fn.temp(), y=fn.temp(), n=fn.temp();
       fn.emit("DC_PRELOADI",{0,0});
@@ -2589,7 +3346,7 @@ struct Selector {
       unsigned i = arg.getArgNo();
       auto r = fn.temp();
       require(offsets[i] <= 2047, "frame offset exceeds addressing range");
-      if (rematerialize && (types[i]=="ptr" || (reloadScalars && (types[i]=="i32" || types[i]=="float")))) {
+      if ((rematerialize || rematFrameArgs) && (types[i]=="ptr" || ((reloadScalars || rematFrameArgs) && (types[i]=="i32" || types[i]=="float")))) {
         framePointers.emplace(&arg,offsets[i]);
         continue;
       }
@@ -2615,9 +3372,13 @@ struct Selector {
     lowerBlocks(entry);
     if (!prelude.body.empty()) {
       fn.body.insert(fn.body.begin()+init,prelude.body.begin(),prelude.body.end());
+      if (optimize) {
+        simplify(fn, cube && reuseCubeDescriptors, optRegalloc);
+        if (prunePrologueFlag) prunePrologue(fn);
+      }
       // A loop-invariant value stays live across the backedge. Do not
       // sacrifice compilability when that would require spilling.
-      try { (void)allocate(fn); }
+      try { (void)allocate(fn, optRegalloc); }
       catch (const std::runtime_error&) {
         Selector local;
         local.reuseCubeDescriptors = reuseCubeDescriptors;
@@ -2625,6 +3386,8 @@ struct Selector {
         local.forwardScalars = forwardScalars;
         local.reuseFrame = reuseFrame;
         local.earlyFrame = earlyFrame;
+        local.prunePrologueFlag = prunePrologueFlag;
+        local.rematFrameArgs = rematFrameArgs;
         local.patchConstants = patchConstants;
         local.coalesceCopies = coalesceCopies;
       local.shortLiterals = shortLiterals;
@@ -2633,20 +3396,43 @@ struct Selector {
       local.barVFlag = barVFlag;
         local.extendDivRem = extendDivRem && !extendedDivRem;
         local.mixedEntry = mixedEntry;
+        local.ascendc = ascendc;
         local.cacheCounters = cacheCounters;
         local.optimize = optimize;
         local.overlapParams = overlapParams;
+      local.overlapScalarWaits = overlapScalarWaits;
+      local.earlyPipeSignals = earlyPipeSignals;
+      local.pipeAwareBar = pipeAwareBar;
+      local.optPipeSched = optPipeSched;
+      local.optScalarPostRA = optScalarPostRA;
+      local.optRegalloc = optRegalloc;
+      local.optRegallocSplit = optRegallocSplit;
+      local.optConstReuse = optConstReuse;
+      local.optHotColdLayout = optHotColdLayout;
+      local.optBarDowngrade = optBarDowngrade;
         local.vfOptions = vfOptions;
         local.immediateZero = immediateZero;
         local.shortCalls = shortCalls;
         local.reuseSecondPair = reuseSecondPair;
         local.mergeStreams = mergeStreams;
-        local.allowHoist = cube && hoistLimit > 7;
-        if (local.allowHoist) local.hoistLimit = std::max(7u, hoistLimit - 2);
+        unsigned nextLimit = 0;
+        if (cube) {
+          if (ascendc) {
+            if (hoistLimit > 10) nextLimit = hoistLimit - 2;
+            else if (hoistLimit > 1) nextLimit = hoistLimit - 1;
+          } else {
+            if (hoistLimit > 10) nextLimit = 10;
+            else if (hoistLimit > 7) nextLimit = 7;
+          }
+        }
+        local.allowHoist = nextLimit > 0;
+        if (local.allowHoist) local.hoistLimit = nextLimit;
         return local.run(entry,relocatable);
       }
+    } else if (optimize) {
+      simplify(fn, cube && reuseCubeDescriptors, optRegalloc);
+      if (prunePrologueFlag) prunePrologue(fn);
     }
-    if (optimize) simplify(fn, cube && reuseCubeDescriptors);
     // Each scalar word takes four bytes. A VF can add a NOP and one
     // extension word. Bound all helper addresses before shortening calls.
     if (shortCalls) {
@@ -2661,14 +3447,31 @@ struct Selector {
           longForm.forwardScalars = forwardScalars;
           longForm.reuseFrame = reuseFrame;
           longForm.earlyFrame = earlyFrame;
+          longForm.prunePrologueFlag = prunePrologueFlag;
+          longForm.rematFrameArgs = rematFrameArgs;
           longForm.patchConstants = patchConstants;
           longForm.coalesceCopies = coalesceCopies;
+          longForm.shortLiterals = shortLiterals;
+          longForm.selectLocalChoices = selectLocalChoices;
+          longForm.immediateMul = immediateMul;
+          longForm.barVFlag = barVFlag;
           longForm.extendDivRem = extendDivRem;
           longForm.mixedEntry = mixedEntry;
+          longForm.ascendc = ascendc;
           longForm.cacheCounters = cacheCounters;
           longForm.optimize = true;
           longForm.mergeStreams = mergeStreams;
           longForm.overlapParams = overlapParams;
+          longForm.overlapScalarWaits = overlapScalarWaits;
+          longForm.earlyPipeSignals = earlyPipeSignals;
+          longForm.pipeAwareBar = pipeAwareBar;
+          longForm.optPipeSched = optPipeSched;
+          longForm.optScalarPostRA = optScalarPostRA;
+          longForm.optRegalloc = optRegalloc;
+          longForm.optRegallocSplit = optRegallocSplit;
+          longForm.optConstReuse = optConstReuse;
+          longForm.optHotColdLayout = optHotColdLayout;
+          longForm.optBarDowngrade = optBarDowngrade;
           longForm.vfOptions = vfOptions;
           longForm.immediateZero = immediateZero;
           longForm.shortCalls = false;
@@ -2680,8 +3483,9 @@ struct Selector {
       }
     }
     std::vector<unsigned> regs;
+    uint64_t spillBase = ~uint64_t(0);
     try {
-      try { regs = allocate(fn); }
+      try { regs = allocate(fn, optRegalloc); }
       catch (const std::runtime_error&) {
         if (!optimize || !reloadScalars || (shortCalls && !fn.helpers.empty())) throw;
         regs = rematerializeScalars(fn);
@@ -2707,6 +3511,8 @@ struct Selector {
         retry.forwardScalars = forwardScalars;
         retry.reuseFrame = reuseFrame;
         retry.earlyFrame = earlyFrame;
+        retry.prunePrologueFlag = prunePrologueFlag;
+        retry.rematFrameArgs = rematFrameArgs;
         retry.patchConstants = patchConstants;
         retry.coalesceCopies = coalesceCopies;
         retry.shortLiterals = shortLiterals;
@@ -2714,6 +3520,7 @@ struct Selector {
         retry.immediateMul = immediateMul;
         retry.barVFlag = barVFlag;
         retry.mixedEntry = mixedEntry;
+        retry.ascendc = ascendc;
         retry.cacheCounters = cacheCounters;
         retry.optimize = optimize;
         retry.shortCalls = shortCalls;
@@ -2722,17 +3529,87 @@ struct Selector {
         retry.allowHoist = allowHoist;
         retry.hoistLimit = hoistLimit;
         retry.overlapParams = overlapParams;
+        retry.overlapScalarWaits = overlapScalarWaits;
+        retry.earlyPipeSignals = earlyPipeSignals;
+        retry.pipeAwareBar = pipeAwareBar;
+        retry.optPipeSched = optPipeSched;
+        retry.optScalarPostRA = optScalarPostRA;
+        retry.optRegalloc = optRegalloc;
+        retry.optRegallocSplit = optRegallocSplit;
+        retry.optConstReuse = optConstReuse;
+        retry.optHotColdLayout = optHotColdLayout;
+        retry.optBarDowngrade = optBarDowngrade;
         retry.vfOptions = vfOptions;
         retry.immediateZero = immediateZero;
         return retry.run(entry,relocatable);
       }
-      if (exhausted && !usedCounterCache) throw;
+      if (exhausted && !usedCounterCache) {
+        if (!ascendc) throw;
+        uint64_t newFrame = stackFrameSize;
+        if (optRegallocSplit) spillBase = (stackFrameSize + 7) & ~uint64_t(7);
+        regs = spillAndAllocate(fn, newFrame, optRegalloc, optRegallocSplit);
+        if (newFrame > stackFrameSize) {
+          require(newFrame <= 0x100000, "stack frame exceeds 1MB");
+          uint64_t baseOff = 0x100000 - newFrame;
+          if (stackFrameSize > 0) {
+            bool patched = false;
+            for (size_t i = 0; i + 1 < fn.body.size(); ++i) {
+              if (fn.body[i].opcode == "LABEL" || fn.body[i].symbolic) break;
+              if (fn.body[i].opcode == "MOVI" && fn.body[i].args.size() >= 2 &&
+                  !fn.body[i].args[0].virt && fn.body[i].args[0].value == 29 &&
+                  fn.body[i+1].opcode == "MOVK" && fn.body[i+1].args.size() >= 3 &&
+                  !fn.body[i+1].args[0].virt && fn.body[i+1].args[0].value == 29 &&
+                  !fn.body[i+1].args[2].virt && fn.body[i+1].args[2].value == 1) {
+                fn.body[i].args[1].value = int64_t(baseOff & 65535);
+                fn.body[i+1].args[1].value = int64_t((baseOff >> 16) & 65535);
+                patched = true;
+                break;
+              }
+            }
+            require(patched, "missing existing X29 stack prologue");
+            stackFrameSize = newFrame;
+          } else {
+            MachineFunction pro;
+            pro.registers = fn.registers;
+            pro.group = fn.group + 1;
+            pro.emit("MOVI", {29, int64_t(baseOff & 65535)});
+            pro.emit("MOVK", {29, int64_t((baseOff >> 16) & 65535), 1});
+            auto sys = pro.temp(), para = pro.temp(), cid = pro.temp(), mask = pro.temp(), prod = pro.temp();
+            pro.emit("MOV_SPR2X", {sys, 67});
+            pro.emit("MOV_SPR2X", {para, 4});
+            pro.emit("ADD", {29, 29, sys});
+            pro.emit("MOV_SPR2X", {cid, 16});
+            pro.emit("MOVI", {mask, 32767});
+            pro.emit("SHRI", {para, 52, 1});
+            pro.emit("AND", {cid, cid, mask});
+            pro.emit("ADDI", {para, para, 2});
+            pro.emit("SHLI", {para, 14, 3});
+            pro.emit("ADDI", {cid, cid, 1});
+            pro.emit("MUL", {prod, cid, para});
+            pro.emit("ADD", {29, 29, prod});
+            ++pro.group;
+            fn.registers = pro.registers;
+            fn.group = pro.group;
+            size_t insertPos = 0;
+            if (fn.body.size() >= 2 &&
+                fn.body[0].opcode == "MOV_SPR2X" && !fn.body[0].args[0].virt && fn.body[0].args[0].value == 0 &&
+                fn.body[1].opcode == "MOVK" && !fn.body[1].args[0].virt && fn.body[1].args[0].value == 0) {
+              insertPos = 2;
+            }
+            fn.body.insert(fn.body.begin() + insertPos, pro.body.begin(), pro.body.end());
+            stackFrameSize = newFrame;
+            regs = spillAndAllocate(fn, stackFrameSize, optRegalloc, optRegallocSplit);
+          }
+        }
+      } else {
       Selector local;
       local.reuseCubeDescriptors = reuseCubeDescriptors;
       local.pruneWords = pruneWords;
       local.forwardScalars = forwardScalars;
       local.reuseFrame = reuseFrame;
       local.earlyFrame = earlyFrame;
+      local.prunePrologueFlag = prunePrologueFlag;
+      local.rematFrameArgs = rematFrameArgs;
       local.patchConstants = patchConstants;
       local.coalesceCopies = coalesceCopies;
       local.shortLiterals = shortLiterals;
@@ -2740,12 +3617,23 @@ struct Selector {
       local.immediateMul = immediateMul;
       local.barVFlag = barVFlag;
       local.mixedEntry = mixedEntry;
+      local.ascendc = ascendc;
       local.extendDivRem = extendDivRem;
       local.cacheCounters = cacheCounters && !exhausted;
       local.optimize = optimize;
       local.shortCalls = shortCalls && !rematerialize;
       local.allowHoist = false;
       local.overlapParams = overlapParams;
+      local.overlapScalarWaits = overlapScalarWaits;
+      local.earlyPipeSignals = earlyPipeSignals;
+      local.pipeAwareBar = pipeAwareBar;
+      local.optPipeSched = optPipeSched;
+      local.optScalarPostRA = optScalarPostRA;
+      local.optRegalloc = optRegalloc;
+      local.optRegallocSplit = optRegallocSplit;
+      local.optConstReuse = optConstReuse;
+      local.optHotColdLayout = optHotColdLayout;
+      local.optBarDowngrade = optBarDowngrade;
       local.vfOptions = vfOptions;
       local.immediateZero = immediateZero;
       if (exhausted) {
@@ -2758,13 +3646,35 @@ struct Selector {
       local.rematerialize = true;
       local.reuseIndexedBase = !rematerialize;
       return local.run(entry,relocatable);
+      }
     }
     if (optimize && forwardScalars) forwardRebuilt(fn,regs);
-    if (optimize && patchConstants) patchLiterals(fn,regs);
-    if (optimize) schedule(fn, regs, overlapParams);
+    if (optimize && (optScalarPostRA || optConstReuse)) optimizeScalarPostRA(fn, regs, optConstReuse, spillBase);
+    if (optimize && (patchConstants || optConstReuse)) patchLiterals(fn,regs);
+    if (optimize && optBarDowngrade) downgradeBarAll(fn);
+    if (optimize) schedule(fn, regs, ScheduleOptions{overlapParams, overlapScalarWaits, earlyPipeSignals, pipeAwareBar, optPipeSched});
     if (optimize && earlyFrame) prefetchFrameLoads(fn,regs);
     if (optimize && coalesceCopies) coalesceScalarCopies(fn,regs);
-    return emitElf(entry.getName().str(), assemble(fn, regs), types, fn.helpers, relocatable, fn.pool, cube);
+    if (optimize && (optScalarPostRA || optConstReuse)) optimizeScalarPostRA(fn, regs, optConstReuse, spillBase);
+    if (optimize && optHotColdLayout) layoutBlocks(fn, regs);
+    uint32_t schedMode = 0;
+    if (const auto* M = entry.getParent()) {
+      if (const auto* named = M->getNamedMetadata("hivm.annotations")) {
+        for (unsigned i = 0; i < named->getNumOperands(); ++i) {
+          const auto* md = named->getOperand(i);
+          if (!md || md->getNumOperands() < 3) continue;
+          const auto* fnMd = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(md->getOperand(0));
+          const auto* keyMd = llvm::dyn_cast_or_null<llvm::MDString>(md->getOperand(1));
+          const auto* valMd = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(md->getOperand(2));
+          if (!fnMd || !keyMd || !valMd) continue;
+          if (fnMd->getValue() != &entry || keyMd->getString() != "launch-schedule-mode") continue;
+          if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(valMd->getValue())) {
+            schedMode = static_cast<uint32_t>(ci->getZExtValue());
+          }
+        }
+      }
+    }
+    return emitElf(entry.getName().str(), assemble(fn, regs, true), types, fn.helpers, relocatable, fn.pool, cube, uint32_t(stackFrameSize), schedMode);
   }
 };
 
@@ -2775,8 +3685,285 @@ struct MixedSignature {
 
 struct ScalarOptions {
   bool aic = false, aiv = false, coalesce = false;
-  bool shortLiterals = false, selectLocalChoices = false, simtVSync = false, immediateMul = false, barVFlag = false, vfRecipDiv = false;
+  bool shortLiterals = false, selectLocalChoices = false, simtVSync = false, immediateMul = false, barVFlag = false, vfRecipDiv = false, prunePrologue = false, rematFrameArgs = false, overlapScalarWaits = false, earlyPipeSignals = false, pipeAwareBar = false, optPipeSched = false, optScalarPostRA = false, optRegalloc = false, optRegallocSplit = false, optConstReuse = false, optHotColdLayout = false, optBarDowngrade = false, optUnrollCubeLoops = false;
 };
+
+// Eliminate side-effect-free counted single-block loops with no live-out values
+// (e.g. residual address-math loops left behind after VF loop outlining).
+void eliminateDeadPureLoops(Function& fn) {
+  std::vector<BasicBlock*> toErase;
+  for (auto& bb : fn) {
+    auto* br = dyn_cast<BranchInst>(bb.getTerminator());
+    if (!br || !br->isConditional()) continue;
+    BasicBlock* tBB = br->getSuccessor(0);
+    BasicBlock* fBB = br->getSuccessor(1);
+    BasicBlock* exitBB = nullptr;
+    bool backOnTrue = false;
+    if (tBB == &bb && fBB != &bb) { exitBB = fBB; backOnTrue = true; }
+    else if (fBB == &bb && tBB != &bb) { exitBB = tBB; backOnTrue = false; }
+    else continue;
+
+    BasicBlock* pre = nullptr;
+    unsigned nPred = 0;
+    bool hasSelf = false;
+    for (BasicBlock* p : predecessors(&bb)) {
+      ++nPred;
+      if (p == &bb) hasSelf = true;
+      else pre = p;
+    }
+    if (!hasSelf || nPred != 2 || !pre) continue;
+
+    // Require no live-out values and no side-effecting instructions.
+    bool pureAndDead = true;
+    for (auto& inst : bb) {
+      if (inst.isTerminator()) continue;
+      if (!isa<PHINode>(inst) && (inst.mayHaveSideEffects() || inst.mayReadOrWriteMemory())) {
+        pureAndDead = false; break;
+      }
+      for (User* u : inst.users()) {
+        auto* ui = dyn_cast<llvm::Instruction>(u);
+        if (!ui || ui->getParent() != &bb) { pureAndDead = false; break; }
+      }
+      if (!pureAndDead) break;
+    }
+    if (!pureAndDead) continue;
+
+    // Verify finite counted termination: iv = phi [0, pre], [ivNext, bb],
+    // ivNext = add iv, 1, cmp = icmp eq/ne/ult ivNext, tripCount.
+    auto* cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp || cmp->getParent() != &bb) continue;
+    auto pred = cmp->getPredicate();
+    bool eqExit = (!backOnTrue && pred == CmpInst::ICMP_EQ) ||
+                  (backOnTrue && (pred == CmpInst::ICMP_NE ||
+                                  pred == CmpInst::ICMP_ULT ||
+                                  pred == CmpInst::ICMP_SLT));
+    if (!eqExit) continue;
+    auto checkIV = [&](Value* lhs, Value* rhs) {
+      auto* inc = dyn_cast<BinaryOperator>(lhs);
+      if (!inc || inc->getParent() != &bb || inc->getOpcode() != llvm::Instruction::Add) return false;
+      auto* one = dyn_cast<ConstantInt>(inc->getOperand(1));
+      if (!one || !one->isOne()) return false;
+      auto* phi = dyn_cast<PHINode>(inc->getOperand(0));
+      if (!phi || phi->getParent() != &bb) return false;
+      int preIdx = phi->getBasicBlockIndex(pre);
+      int backIdx = phi->getBasicBlockIndex(&bb);
+      if (preIdx < 0 || backIdx < 0) return false;
+      auto* zero = dyn_cast<ConstantInt>(phi->getIncomingValue(preIdx));
+      if (!zero || !zero->isZero() || phi->getIncomingValue(backIdx) != inc) return false;
+      if (auto* ri = dyn_cast<llvm::Instruction>(rhs); ri && ri->getParent() == &bb) return false;
+      return true;
+    };
+    if (!checkIV(cmp->getOperand(0), cmp->getOperand(1)) &&
+        !((pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) &&
+          checkIV(cmp->getOperand(1), cmp->getOperand(0))))
+      continue;
+
+    // Ensure exitBB does not already have `pre` as a predecessor if exitBB has PHIs.
+    bool exitHasPhis = isa<PHINode>(exitBB->front());
+    bool preHasExit = false;
+    if (exitHasPhis) {
+      for (BasicBlock* s : successors(pre))
+        if (s == exitBB) { preHasExit = true; break; }
+      if (preHasExit) continue;
+    }
+
+    llvm::Instruction* preTerm = pre->getTerminator();
+    for (unsigned s = 0; s < preTerm->getNumSuccessors(); ++s)
+      if (preTerm->getSuccessor(s) == &bb) preTerm->setSuccessor(s, exitBB);
+    if (exitHasPhis) {
+      for (auto& phi : exitBB->phis()) {
+        int idx = phi.getBasicBlockIndex(&bb);
+        if (idx >= 0) phi.setIncomingBlock(idx, pre);
+      }
+    }
+    toErase.push_back(&bb);
+  }
+  for (BasicBlock* bb : toErase) {
+    bb->dropAllReferences();
+    bb->eraseFromParent();
+  }
+}
+
+// Widen provably 8-byte-aligned constant-byte fill loops:
+//   for (i = 0; i < N; ++i) *(i8*)(base + i) = C   (N >= 16, N % 8 == 0)
+// into 64-bit store loops:
+//   for (i = 0; i < N/8; ++i) *((i64*)base + i) = splat64(C).
+void widenConstantByteStoreLoops(Function& fn) {
+  auto isAligned8 = [](const Value* ptr, unsigned storeAlign) -> bool {
+    if (storeAlign >= 8) return true;
+    auto isMultiple8 = [](const Value* v) -> bool {
+      if (auto* c = dyn_cast<ConstantInt>(v)) return (c->getZExtValue() % 8) == 0;
+      if (auto* add = dyn_cast<BinaryOperator>(v);
+          add && add->getOpcode() == llvm::Instruction::Add) {
+        auto* c = dyn_cast<ConstantInt>(add->getOperand(1));
+        auto* call = dyn_cast<CallInst>(add->getOperand(0));
+        if (c && (c->getZExtValue() % 8) == 0 && call && call->getCalledFunction() &&
+            call->getCalledFunction()->getName() == "llvm.hivm.GET.SYS.VA.BASE")
+          return true;
+      }
+      return false;
+    };
+    if (auto* gep = dyn_cast<GetElementPtrInst>(ptr)) {
+      if (gep->getNumIndices() != 1) return false;
+      const Value* base = gep->getPointerOperand();
+      const Value* idx = gep->getOperand(1);
+      bool baseOk = false;
+      if (auto* ce = dyn_cast<ConstantExpr>(base);
+          ce && ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        if (auto* c = dyn_cast<ConstantInt>(ce->getOperand(0)))
+          baseOk = (c->getZExtValue() % 8) == 0;
+      } else if (auto* i2p = dyn_cast<IntToPtrInst>(base)) {
+        baseOk = isMultiple8(i2p->getOperand(0));
+      }
+      return baseOk && isMultiple8(idx);
+    }
+    if (auto* a = dyn_cast<AllocaInst>(ptr)) return a->getAlign().value() >= 8;
+    return false;
+  };
+
+  for (auto& bb : fn) {
+    auto* br = dyn_cast<BranchInst>(bb.getTerminator());
+    if (!br || !br->isConditional()) continue;
+    BasicBlock* tBB = br->getSuccessor(0);
+    BasicBlock* fBB = br->getSuccessor(1);
+    bool backOnTrue = (tBB == &bb && fBB != &bb);
+    bool backOnFalse = (fBB == &bb && tBB != &bb);
+    if (!backOnTrue && !backOnFalse) continue;
+
+    BasicBlock* pre = nullptr;
+    unsigned nPred = 0;
+    bool hasSelf = false;
+    for (BasicBlock* p : predecessors(&bb)) {
+      ++nPred;
+      if (p == &bb) hasSelf = true;
+      else pre = p;
+    }
+    if (!hasSelf || nPred != 2 || !pre) continue;
+
+    PHINode* iv = nullptr;
+    GetElementPtrInst* gep = nullptr;
+    StoreInst* st = nullptr;
+    BinaryOperator* inc = nullptr;
+    ICmpInst* cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp || cmp->getParent() != &bb) continue;
+    bool ok = true;
+    for (auto& inst : bb) {
+      if (&inst == br || &inst == cmp) continue;
+      for (User* u : inst.users()) {
+        auto* ui = dyn_cast<llvm::Instruction>(u);
+        if (!ui || ui->getParent() != &bb) { ok = false; break; }
+      }
+      if (!ok) break;
+      if (auto* p = dyn_cast<PHINode>(&inst)) {
+        if (iv) { ok = false; break; }
+        iv = p;
+      } else if (auto* g = dyn_cast<GetElementPtrInst>(&inst)) {
+        if (gep) { ok = false; break; }
+        gep = g;
+      } else if (auto* s = dyn_cast<StoreInst>(&inst)) {
+        if (st || s->isVolatile() || s->isAtomic()) { ok = false; break; }
+        st = s;
+      } else if (auto* b = dyn_cast<BinaryOperator>(&inst)) {
+        if (inc) { ok = false; break; }
+        inc = b;
+      } else {
+        ok = false; break;
+      }
+    }
+    if (!ok || !iv || !gep || !st || !inc) continue;
+    if (!iv->getType()->isIntegerTy(64)) continue;
+    int preIdx = iv->getBasicBlockIndex(pre);
+    int backIdx = iv->getBasicBlockIndex(&bb);
+    if (preIdx < 0 || backIdx < 0) continue;
+    auto* zero = dyn_cast<ConstantInt>(iv->getIncomingValue(preIdx));
+    if (!zero || !zero->isZero() || iv->getIncomingValue(backIdx) != inc) continue;
+    if (inc->getOpcode() != llvm::Instruction::Add || inc->getOperand(0) != iv) continue;
+    auto* one = dyn_cast<ConstantInt>(inc->getOperand(1));
+    if (!one || !one->isOne()) continue;
+
+    auto pred = cmp->getPredicate();
+    bool eqExit = (!backOnTrue && pred == CmpInst::ICMP_EQ) ||
+                  (backOnTrue && (pred == CmpInst::ICMP_NE || pred == CmpInst::ICMP_ULT));
+    if (!eqExit) continue;
+    unsigned tripOp = (cmp->getOperand(0) == inc) ? 1 : (cmp->getOperand(1) == inc ? 0 : 2);
+    if (tripOp == 2) continue;
+    auto* tripC = dyn_cast<ConstantInt>(cmp->getOperand(tripOp));
+    if (!tripC || tripC->getZExtValue() < 16 || (tripC->getZExtValue() % 8) != 0) continue;
+
+    auto* byteVal = dyn_cast<ConstantInt>(st->getValueOperand());
+    if (!byteVal || !byteVal->getType()->isIntegerTy(8)) continue;
+    if (st->getPointerOperand() != gep || !gep->hasOneUse()) continue;
+    if (!gep->getSourceElementType()->isIntegerTy(8) || gep->getNumIndices() != 1 ||
+        gep->getOperand(1) != iv) continue;
+    if (!isAligned8(gep->getPointerOperand(), unsigned(st->getAlign().value()))) continue;
+
+    uint64_t b = byteVal->getZExtValue() & 0xffULL;
+    uint64_t splat = b * 0x0101010101010101ULL;
+    Type* i64Ty = Type::getInt64Ty(fn.getContext());
+    auto* newGep = GetElementPtrInst::Create(i64Ty, gep->getPointerOperand(), {iv}, "", st->getIterator());
+    newGep->setIsInBounds(gep->isInBounds());
+    new StoreInst(ConstantInt::get(i64Ty, splat), newGep, false, Align(8), st->getIterator());
+    st->eraseFromParent();
+    gep->eraseFromParent();
+    cmp->setOperand(tripOp, ConstantInt::get(i64Ty, tripC->getZExtValue() / 8));
+  }
+}
+
+// Hoist loop-invariant pure VF intrinsics (pset, vci, vbr, vdups, pure elementwise
+// shifts/adds/logic) from a loop header into its unique unconditional preheader.
+void hoistVFLoopInvariants(Function& fn) {
+  auto isPureVFIntrinsic = [](StringRef name) {
+    if (!name.consume_front("llvm.hivm.")) return false;
+    return name.starts_with("pset.") || name.starts_with("vci.") ||
+           name.starts_with("vbr.") || name.starts_with("vdups.") ||
+           name.starts_with("vshrs.") || name.starts_with("vshls.") ||
+           name.starts_with("vadds.") || name.starts_with("vmuls.") ||
+           name.starts_with("vand.") || name.starts_with("vor.") ||
+           name.starts_with("vxor.") || name.starts_with("vadd.") ||
+           name.starts_with("vsub.") || name.starts_with("vmul.") ||
+           name.starts_with("vselr.");
+  };
+  for (auto& bb : fn) {
+    // Identify a loop header with a unique unconditional non-loop preheader
+    // that is the function entry block (strictly dominates the entire loop).
+    BasicBlock* entryBB = &fn.getEntryBlock();
+    if (&bb == entryBB) continue;
+    auto* preBr = dyn_cast<BranchInst>(entryBB->getTerminator());
+    if (!preBr || preBr->isConditional() || preBr->getSuccessor(0) != &bb) continue;
+    bool hasBackPred = false;
+    for (BasicBlock* p : predecessors(&bb))
+      if (p != entryBB) hasBackPred = true;
+    if (!hasBackPred) continue;
+
+    std::vector<llvm::Instruction*> toMove;
+    std::set<Value*> moved;
+    for (auto& inst : bb) {
+      if (isa<PHINode>(inst) || inst.isTerminator()) continue;
+      bool pure = false;
+      if (auto* call = dyn_cast<CallInst>(&inst)) {
+        if (auto* callee = call->getCalledFunction())
+          pure = isPureVFIntrinsic(callee->getName());
+      } else if (isa<BinaryOperator>(inst) || isa<CastInst>(inst)) {
+        pure = true;
+      }
+      if (!pure) continue;
+      bool inv = true;
+      for (Value* op : inst.operands()) {
+        if (auto* oi = dyn_cast<llvm::Instruction>(op)) {
+          if (oi->getParent() != entryBB && !moved.count(oi)) {
+            inv = false; break;
+          }
+        }
+      }
+      if (inv) {
+        toMove.push_back(&inst);
+        moved.insert(&inst);
+      }
+    }
+    for (llvm::Instruction* inst : toMove)
+      inst->moveBefore(preBr->getIterator());
+  }
+}
 
 void foldReciprocalDivs(Module& module) {
   auto isFullMask = [](Value* v) {
@@ -2841,7 +4028,7 @@ void foldReciprocalDivs(Module& module) {
   }
 }
 
-Bytes compile(StringRef input, bool optimize, bool relocatable, bool mergeInit, bool reusePair, unsigned grid, bool emitCubeIR, MixedSignature* pair = nullptr, bool vectorSide = false, bool mergeStreams = true, StreamMode streamMode = StreamMode::HostTrips, bool overlapParams = false, VFOptions vfOptions = {}, bool immediateZero = false, bool reuseCubeDescriptors = false, bool pruneWords = false, bool forwardScalars = false, ScalarOptions literals = {}, bool reuseFrame = false, bool earlyFrame = false) {
+Bytes compile(StringRef input, bool optimize, bool relocatable, bool mergeInit, bool reusePair, unsigned grid, bool emitCubeIR, MixedSignature* pair = nullptr, bool vectorSide = false, bool mergeStreams = true, StreamMode streamMode = StreamMode::HostTrips, bool overlapParams = false, VFOptions vfOptions = {}, bool immediateZero = false, bool reuseCubeDescriptors = false, bool pruneWords = false, bool forwardScalars = false, ScalarOptions literals = {}, bool reuseFrame = false, bool earlyFrame = false, StringRef kernelName = "", std::optional<unsigned> hoistLimitOverride = {}) {
   LLVMContext context;
   auto file = MemoryBuffer::getFile(input);
   if (!file) throw std::runtime_error(file.getError().message());
@@ -2871,19 +4058,41 @@ Bytes compile(StringRef input, bool optimize, bool relocatable, bool mergeInit, 
       continue;
     }
     if (f.hasInternalLinkage() && f.getCallingConv() == 999) continue;
-    require(!entry && f.hasExternalLinkage() && f.getCallingConv() == 0, "expected one CCE entry");
+    if (!kernelName.empty()) {
+      StringRef expectedSuffix = pair ? (vectorSide ? "_mix_aiv" : "_mix_aic") : "";
+      if (f.getName() == kernelName ||
+          (!expectedSuffix.empty() && f.getName() == (kernelName.str() + expectedSuffix.str()))) {
+        require((f.hasExternalLinkage() || f.hasWeakODRLinkage()) && f.getCallingConv() == 0,
+                "invalid selected CCE entry");
+        entry = &f;
+      }
+      continue;
+    }
+    if (f.getName() == "__init_kfc_workspace_addr") continue;
+    require(!entry && (f.hasExternalLinkage() || f.hasWeakODRLinkage()) && f.getCallingConv() == 0, "expected one CCE entry");
     entry = &f;
   }
   require(entry, "missing CCE entry");
+  if (entry->hasFnAttribute("target-cpu")) {
+    auto cpu = entry->getFnAttribute("target-cpu").getValueAsString();
+    if (cpu == "dav-c310-vec" || cpu == "dav-c310-cube") {
+      entry->addFnAttr("target-cpu", "dav-c310");
+      if (!pair && !entry->hasFnAttribute("vec-only-kernel") && !entry->hasFnAttribute("cube-only-kernel"))
+        entry->addFnAttr(cpu == "dav-c310-vec" ? "vec-only-kernel" : "cube-only-kernel");
+    }
+  }
   if (pair) {
     StringRef suffix = vectorSide ? "_mix_aiv" : "_mix_aic";
-    auto base = entry->getName();
-    require(base.consume_back(suffix) && !base.empty(), "expected paired _mix_aic and _mix_aiv entries");
+    auto baseRef = entry->getName();
+    bool hasSuffix = baseRef.consume_back(suffix);
+    std::string base = baseRef.str();
+    require((hasSuffix || !kernelName.empty()) && !base.empty(), "expected paired _mix_aic and _mix_aiv entries");
+    if (!hasSuffix) entry->setName(base + suffix.str());
     require(!entry->hasFnAttribute("cube-only-kernel") && !entry->hasFnAttribute("vec-only-kernel"),
             "mixed input must not declare a single-core entry");
     std::vector<std::string> types;
     for (auto& arg : entry->args()) types.push_back(abi(arg.getType()));
-    if (!vectorSide) *pair = {base.str(),types};
+    if (!vectorSide) *pair = {base,types};
     else require(pair->base==base && pair->types==types,"mixed entry names or parameter types differ");
     entry->addFnAttr(vectorSide ? "vec-only-kernel" : "cube-only-kernel");
     if (vectorSide && optimize) {
@@ -2903,8 +4112,59 @@ Bytes compile(StringRef input, bool optimize, bool relocatable, bool mergeInit, 
       }
     }
   }
+  if (!kernelName.empty()) {
+    // Inline non-VF scalar helper functions called by Ascend C kernels.
+    for (unsigned round = 0; round < 64; ++round) {
+      CallInst* target = nullptr;
+      for (auto& bb : *entry) {
+        for (auto& inst : bb) {
+          auto* call = dyn_cast<CallInst>(&inst);
+          if (!call) continue;
+          auto* callee = call->getCalledFunction();
+          if (callee && !callee->isDeclaration() && callee != entry &&
+              callee->getCallingConv() != 999 && call->getCallingConv() != 999) {
+            target = call;
+            break;
+          }
+        }
+        if (target) break;
+      }
+      if (!target) break;
+      InlineFunctionInfo ifi;
+      if (!InlineFunction(*target, ifi).isSuccess()) break;
+    }
+  }
   foldPadSlots(*entry);
-  simplifyFrame(*entry);
+  simplifyFrame(*entry, literals.optUnrollCubeLoops);
+  // Promote promotable static allocas and drop lifetime-only dead allocas.
+  {
+    SmallVector<AllocaInst*, 8> allocas, promotable;
+    for (auto& inst : entry->getEntryBlock())
+      if (auto* slot = dyn_cast<AllocaInst>(&inst)) allocas.push_back(slot);
+    for (auto* slot : allocas) {
+      bool onlyLifetime = true;
+      for (auto* u : slot->users()) {
+        auto* call = dyn_cast<CallInst>(u);
+        if (!call || (call->getIntrinsicID() != Intrinsic::lifetime_start &&
+                      call->getIntrinsicID() != Intrinsic::lifetime_end)) {
+          onlyLifetime = false;
+          break;
+        }
+      }
+      if (onlyLifetime) {
+        SmallVector<llvm::Instruction*, 4> deadUsers;
+        for (auto* u : slot->users()) deadUsers.push_back(cast<llvm::Instruction>(u));
+        for (auto* u : deadUsers) u->eraseFromParent();
+        slot->eraseFromParent();
+      } else if (isAllocaPromotable(slot)) {
+        promotable.push_back(slot);
+      }
+    }
+    if (!promotable.empty()) {
+      DominatorTree dom(*entry);
+      PromoteMemToReg(promotable, dom);
+    }
+  }
   if (!entry->hasFnAttribute("cube-only-kernel")) simplifyUBTransfers(*entry,pair!=nullptr);
   require(!grid || entry->hasFnAttribute("cube-only-kernel"), "grid specialization requires Cube");
   if (entry->hasFnAttribute("cube-only-kernel")) simplifyCubeState(*entry,grid,optimize);
@@ -2943,31 +4203,78 @@ Bytes compile(StringRef input, bool optimize, bool relocatable, bool mergeInit, 
     module->print(stream,nullptr);
     return Bytes(result.begin(),result.end());
   }
-  selector.reuseCubeDescriptors = reuseCubeDescriptors;
-  selector.pruneWords = pruneWords;
-  selector.forwardScalars = forwardScalars;
+  bool defaultAscendcOpt = !kernelName.empty() && optimize;
+  selector.reuseCubeDescriptors = reuseCubeDescriptors || defaultAscendcOpt;
+  selector.pruneWords = pruneWords || defaultAscendcOpt;
+  selector.forwardScalars = forwardScalars || defaultAscendcOpt;
   selector.reuseFrame = reuseFrame;
   selector.earlyFrame = earlyFrame;
-  selector.coalesceCopies = literals.coalesce;
-  selector.shortLiterals = literals.shortLiterals;
+  selector.prunePrologueFlag = literals.prunePrologue;
+  selector.rematFrameArgs = literals.rematFrameArgs;
+  selector.coalesceCopies = literals.coalesce || defaultAscendcOpt;
+  selector.shortLiterals = literals.shortLiterals || defaultAscendcOpt;
   selector.selectLocalChoices = literals.selectLocalChoices;
-  selector.immediateMul = literals.immediateMul;
+  selector.immediateMul = literals.immediateMul || defaultAscendcOpt;
   selector.barVFlag = literals.barVFlag;
   selector.patchConstants = entry->hasFnAttribute("cube-only-kernel") ? literals.aic : literals.aiv;
   selector.optimize = selector.shortCalls = optimize;
   selector.mixedEntry = pair != nullptr;
+  selector.ascendc = !kernelName.empty();
   selector.overlapParams = overlapParams;
+  selector.overlapScalarWaits = literals.overlapScalarWaits;
+  selector.earlyPipeSignals = literals.earlyPipeSignals;
+  selector.pipeAwareBar = literals.pipeAwareBar;
+  selector.optPipeSched = literals.optPipeSched;
+  selector.optScalarPostRA = literals.optScalarPostRA;
+  selector.optRegalloc = literals.optRegalloc || literals.optRegallocSplit;
+  selector.optRegallocSplit = literals.optRegallocSplit;
+  selector.optConstReuse = literals.optConstReuse;
+  selector.optHotColdLayout = literals.optHotColdLayout;
+  selector.optBarDowngrade = literals.optBarDowngrade;
   selector.vfOptions = vfOptions;
   selector.immediateZero = immediateZero;
   selector.reuseSecondPair = reusePair;
   selector.mergeStreams = mergeStreams;
-  if (optimize && entry->hasFnAttribute("cube-only-kernel")) {
+  if (hoistLimitOverride) {
+    selector.allowHoist = *hoistLimitOverride > 0;
+    selector.hoistLimit = *hoistLimitOverride;
+  } else if (optimize && entry->hasFnAttribute("cube-only-kernel")) {
     for (const auto& block : *entry)
       for (const auto& inst : block)
         if (auto* call = dyn_cast<CallInst>(&inst))
-          if (call->getCalledFunction() &&
-              cubeOp(call->getCalledFunction()->getName()) == CubeOp::MadS8)
-            selector.hoistLimit = 14;
+          if (auto* f = call->getCalledFunction()) {
+            auto op = cubeOp(f->getName());
+            if (op == CubeOp::MadS8 || op == CubeOp::MadBF16 || op == CubeOp::MadFP16 ||
+                f->getName().starts_with("llvm.hivm.MMAD.MX."))
+              selector.hoistLimit = 14;
+          }
+  }
+  if (selector.ascendc) {
+    // Inline non-VF device helper functions before lowering.
+    for (unsigned round = 0; round < 16; ++round) {
+      std::vector<CallInst*> toInline;
+      for (auto& block : *entry)
+        for (auto& inst : block)
+          if (auto* call = dyn_cast<CallInst>(&inst))
+            if (auto* callee = call->getCalledFunction();
+                callee && !callee->isDeclaration() && callee != entry &&
+                callee->getCallingConv() != 999 && call->getCallingConv() != 999)
+              toInline.push_back(call);
+      if (toInline.empty()) break;
+      bool changed = false;
+      for (auto* call : toInline) {
+        InlineFunctionInfo ifi;
+        if (InlineFunction(*call, ifi).isSuccess()) changed = true;
+      }
+      if (!changed) break;
+    }
+  }
+  if (optimize) {
+    eliminateDeadPureLoops(*entry);
+    widenConstantByteStoreLoops(*entry);
+    for (auto& f : *module)
+      if (!f.isDeclaration() && f.getCallingConv() == 999)
+        hoistVFLoopInvariants(f);
   }
   return selector.run(*entry, relocatable);
 }
@@ -2982,9 +4289,10 @@ int main(int argc, char** argv) {
     a5::VFOptions vfOptions;
     a5::ScalarOptions literals;
     std::optional<bool> strideFold;
+    std::optional<unsigned> hoistLimit;
     auto streamMode = a5::StreamMode::HostTrips;
     unsigned grid = 0;
-    std::string input, output, vectorInput;
+    std::string input, output, vectorInput, kernelName;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       if (a == "-O2" || a == "-O0") optimize = a == "-O2";
@@ -3021,6 +4329,9 @@ int main(int argc, char** argv) {
       else if (a == "--immediate-mul") literals.immediateMul = true;
       else if (a == "--bar-v-flag") literals.barVFlag = true;
       else if (a == "--vf-recip-div") literals.vfRecipDiv = true;
+      else if (a == "--prune-prologue") literals.prunePrologue = true;
+      else if (a == "--remat-frame-args") literals.rematFrameArgs = true;
+      else if (a == "--nested-vf-loops") vfOptions.nestedLoops = true;
       else if (a == "--patch-aic-literals") literals.aic = true;
       else if (a == "--patch-aiv-literals") literals.aiv = true;
       else if (a == "--forward-rebuilt-scalars") forwardScalars = true;
@@ -3030,6 +4341,26 @@ int main(int argc, char** argv) {
       else if (a == "--reuse-vf-selects") vfOptions.reuseSelects = true;
       else if (a == "--reuse-vf-broadcasts") vfOptions.reuseBroadcasts = true;
       else if (a == "--schedule-vf-loops") vfOptions.scheduleLoops = true;
+      else if (a == "--schedule-vf-blocks") vfOptions.scheduleBlocks = true;
+      else if (a == "--fold-vf-mem-offsets") vfOptions.foldMemOffsets = true;
+      else if (a == "--opt-vf-cfg") vfOptions.optVfCfg = true;
+      else if (a == "--vf-flatten-limit" && i+1 < argc) {
+        unsigned lim = 0;
+        if (llvm::StringRef(argv[++i]).getAsInteger(10, lim) || lim == 0)
+          throw std::invalid_argument("expected positive --vf-flatten-limit");
+        vfOptions.flattenLimit = lim;
+      }
+      else if (a == "--overlap-scalar-waits") literals.overlapScalarWaits = true;
+      else if (a == "--early-pipe-signals") literals.earlyPipeSignals = true;
+      else if (a == "--pipe-aware-bar") literals.pipeAwareBar = true;
+      else if (a == "--opt-pipe-sched") literals.optPipeSched = true;
+      else if (a == "--opt-scalar-postra") literals.optScalarPostRA = true;
+      else if (a == "--opt-regalloc") literals.optRegalloc = true;
+      else if (a == "--opt-regalloc-split") literals.optRegallocSplit = true;
+      else if (a == "--opt-const-reuse") literals.optConstReuse = true;
+      else if (a == "--opt-hot-cold-layout") literals.optHotColdLayout = true;
+      else if (a == "--opt-bar-downgrade") literals.optBarDowngrade = true;
+      else if (a == "--opt-unroll-cube-loops") literals.optUnrollCubeLoops = true;
       else if (a == "--fold-vf-streams") vfOptions.foldStreams = true;
       else if (a == "--reuse-vf-widened") vfOptions.reuseWidened = true;
       else if (a == "--forward-vf-reloads") vfOptions.forwardReloads = true;
@@ -3043,7 +4374,14 @@ int main(int argc, char** argv) {
       }
       else if (a == "--overlap-vf-params") overlapParams = true;
       else if (a == "--reuse-pb-pair") reusePair = true;
+      else if (a == "--hoist-limit" && i+1 < argc) {
+        unsigned lim = 0;
+        if (llvm::StringRef(argv[++i]).getAsInteger(10, lim) || lim > 28)
+          throw std::invalid_argument("expected --hoist-limit in [0,28]");
+        hoistLimit = lim;
+      }
       else if (a == "-c") relocatable = true;
+      else if (a == "--kernel" && i+1 < argc) kernelName = argv[++i];
       else if (a == "-o" && i+1 < argc) output = argv[++i];
       else if (input.empty() && a[0] != '-') input = a;
       else throw std::invalid_argument("unexpected argument " + a);
@@ -3068,6 +4406,30 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("--bar-v-flag requires O2 binary output");
     if (literals.vfRecipDiv && (!optimize || emitCubeIR))
       throw std::invalid_argument("--vf-recip-div requires O2 binary output");
+    if (literals.prunePrologue && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--prune-prologue requires O2 binary output");
+    if (literals.rematFrameArgs && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--remat-frame-args requires O2 binary output");
+    if (literals.overlapScalarWaits && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--overlap-scalar-waits requires O2 binary output");
+    if (literals.earlyPipeSignals && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--early-pipe-signals requires O2 binary output");
+    if (literals.pipeAwareBar && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--pipe-aware-bar requires O2 binary output");
+    if (literals.optScalarPostRA && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-scalar-postra requires O2 binary output");
+    if (literals.optRegalloc && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-regalloc requires O2 binary output");
+    if (literals.optRegallocSplit && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-regalloc-split requires O2 binary output");
+    if (literals.optConstReuse && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-const-reuse requires O2 binary output");
+    if (literals.optHotColdLayout && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-hot-cold-layout requires O2 binary output");
+    if (literals.optBarDowngrade && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--opt-bar-downgrade requires O2 binary output");
+    if (vfOptions.nestedLoops && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--nested-vf-loops requires O2 binary output");
     if ((literals.aic || literals.aiv) && (!optimize || emitCubeIR))
       throw std::invalid_argument("literal patching requires O2 binary output");
     if (earlyFrame && (!optimize || emitCubeIR))
@@ -3088,6 +4450,8 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("--reuse-vf-broadcasts requires O2 binary output");
     if (vfOptions.scheduleLoops && (!optimize || emitCubeIR))
       throw std::invalid_argument("--schedule-vf-loops requires O2 binary output");
+    if (vfOptions.scheduleBlocks && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--schedule-vf-blocks requires O2 binary output");
     if (vfOptions.foldStreams && (!optimize || emitCubeIR))
       throw std::invalid_argument("--fold-vf-streams requires O2 binary output");
     if (vfOptions.reuseWidened && (!optimize || emitCubeIR))
@@ -3098,16 +4462,18 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("--reuse-mac requires O2 binary output");
     if (overlapParams && (!optimize || emitCubeIR))
       throw std::invalid_argument("--overlap-vf-params requires O2 binary output");
+    if (hoistLimit && (!optimize || emitCubeIR))
+      throw std::invalid_argument("--hoist-limit requires O2 binary output");
     a5::Bytes image;
     if (!vectorInput.empty()) {
       if (relocatable || emitCubeIR || grid || vectorInput==input)
         throw std::invalid_argument("mixed EXEC requires two distinct, unspecialized modules");
       a5::MixedSignature signature;
-      auto cube = a5::compile(input,optimize,false,false,false,0,false,&signature,false,true,a5::StreamMode::HostTrips,false,{},false,reuseCubeDescriptors,pruneWords,forwardScalars,literals,reuseFrame,earlyFrame);
-      auto vec = a5::compile(vectorInput,optimize,false,mergeInit,reusePair,0,false,&signature,true,mergeStreams,streamMode,overlapParams,vfOptions,immediateZero,false,pruneWords,forwardScalars,literals,reuseFrame,earlyFrame);
+      auto cube = a5::compile(input,optimize,false,false,false,0,false,&signature,false,true,a5::StreamMode::HostTrips,false,{},false,reuseCubeDescriptors,pruneWords,forwardScalars,literals,reuseFrame,earlyFrame,kernelName,hoistLimit);
+      auto vec = a5::compile(vectorInput,optimize,false,mergeInit,reusePair,0,false,&signature,true,mergeStreams,streamMode,overlapParams,vfOptions,immediateZero,false,pruneWords,forwardScalars,literals,reuseFrame,earlyFrame,kernelName,hoistLimit);
       image = a5::emitMixedElf(signature.base,cube,vec);
     } else {
-      image = a5::compile(input, optimize, relocatable, mergeInit, reusePair, grid, emitCubeIR, nullptr, false, mergeStreams, streamMode, overlapParams, vfOptions, immediateZero, reuseCubeDescriptors, pruneWords,forwardScalars,literals,reuseFrame,earlyFrame);
+      image = a5::compile(input, optimize, relocatable, mergeInit, reusePair, grid, emitCubeIR, nullptr, false, mergeStreams, streamMode, overlapParams, vfOptions, immediateZero, reuseCubeDescriptors, pruneWords,forwardScalars,literals,reuseFrame,earlyFrame,kernelName,hoistLimit);
     }
     std::error_code error;
     llvm::ToolOutputFile file(output, error, llvm::sys::fs::OF_None);

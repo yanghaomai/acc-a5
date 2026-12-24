@@ -578,9 +578,16 @@ inline bool proveUBDma(const llvm::GetElementPtrInst& gep, const llvm::CallInst&
       name=="llvm.hivm.ND.DMA.OUT.TO.UB.b32")
     return dma.getArgOperand(0)==&gep && proveNDDma(dma);
   if (window(gep,dma)) return true;
-  bool fp32 = name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.f32.DV";
-  bool input = fp32 || name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.bf16.DV" ||
-               name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.f16.DV";
+  bool fp32 = name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.f32.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.u32.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.s32.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.i32.DV";
+  bool fp16 = name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.bf16.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.f16.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.u16.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.s16.DV" ||
+              name == "llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.i16.DV";
+  bool input = name.starts_with("llvm.hivm.MOV.OUT.TO.UB.ALIGN.V2.") && name.ends_with(".DV");
   if ((!input && name != "llvm.hivm.MOV.UB.TO.OUT.ALIGN.V2.DV") ||
       dma.getArgOperand(input ? 0 : 1) != &gep) return false;
   // The UB stride equals the byte count per row. Only fixed descriptors
@@ -607,7 +614,7 @@ inline bool proveUBDma(const llvm::GetElementPtrInst& gep, const llvm::CallInst&
     auto* block = dma.getParent();
     // A single short row. Both strides and the byte count must contain
     // precisely 2*columns, with no padding or extra descriptor flags.
-    if (input && !fp32 && is(desc->getOperand(1),flags)) {
+    if (input && fp16 && is(desc->getOperand(1),flags)) {
       auto* len = op(shifted(desc->getOperand(0),25),llvm::Instruction::And);
       auto* low = op(stride->getOperand(1),llvm::Instruction::And);
       auto* rowBase = dyn_cast<GetElementPtrInst>(base);

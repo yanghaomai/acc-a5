@@ -119,5 +119,162 @@ int main() {
     unchanged(join({loop,div,convert,next,send})); // truncated
     unchanged(join({div,convert,next,send})); // no loop
   }
+
+  // ---- Wave-B B1: Full-ISA scheduleVectorLoopBody + scheduleVectorBlocks ----
+  auto join = [](std::initializer_list<Code> parts) {
+    Code result;
+    for (auto& part : parts) result.insert(result.end(), part.begin(), part.end());
+    return result;
+  };
+
+  // 1. scheduleVector (groupDivides) no longer treats VEXP/VSUB/VMAX/VMADD/VCVT as Barriers.
+  {
+    auto loop = encode("VLOOPV2", {64, 5, 1, 1});
+    auto div1 = encode("VDIV", {3, 3, 4, 1, 7});
+    auto exp1 = encode("VEXP", {5, 3, 1});
+    auto sub1 = encode("VSUB", {7, 5, 8, 1, 7});
+    auto max1 = encode("VMAX", {9, 7, 10, 1, 7});
+    auto div2 = encode("VDIV", {6, 0, 4, 1, 7});
+    auto send = encode("SEND", {});
+    auto body = join({loop, div1, exp1, sub1, max1, div2, send});
+    scheduleVector(body);
+    require(body == join({loop, div1, div2, exp1, sub1, max1, send}),
+            "VDIV should pass independent VEXP/VSUB/VMAX without false barrier");
+  }
+
+  // 2. Full-ISA list scheduling interleaves independent VLD + VEXP/VSQRT/VMADD/VCVT chains.
+  {
+    auto ld0  = encode("VLDI", {0, 32, 0, 0, 0});
+    auto exp0 = encode("VEXP", {1, 0, 1});
+    auto sub0 = encode("VSUB", {2, 1, 10, 1, 7});
+    auto cvt0 = encode("VCVT_F32_BF16", {3, 2, 1, 0, 0, 0});
+    auto ld1  = encode("VLDI", {4, 33, 0, 0, 0});
+    auto sq1  = encode("VSQRT", {5, 4, 1});
+    auto max1 = encode("VMAX", {6, 5, 11, 1, 7});
+    auto cvt1 = encode("VCVT_F32_BF16", {7, 6, 1, 0, 0, 0});
+    auto body = join({ld0, exp0, sub0, cvt0, ld1, sq1, max1, cvt1});
+    VectorScheduleStats stats;
+    scheduleVectorLoopBody(body, &stats);
+    require(stats.unknownFences == 0, "unexpected unknown fences on full-ISA chain");
+    require(stats.regionsReordered == 1 && stats.instructionsMoved > 0,
+            "expected VLD/VEXP/VSQRT/VSUB/VMAX/VCVT chains to interleave");
+    // Both loads must be hoisted before their respective transcendentals,
+    // and ld1 must be issued before exp0 finishes (at index 1).
+    auto first = decode({body.begin(), body.begin() + 4}, Domain::Vector);
+    auto second = decode({body.begin() + 4, body.begin() + 8}, Domain::Vector);
+    require(first.opcode == "VLDI" && second.opcode == "VLDI",
+            "expected both independent VLDIs to issue back-to-back first");
+  }
+
+  // 3. Read-modify-write safety for VMADD_F32 / VMULA_F32 / VAXPY_F32 (vd is read & written).
+  {
+    auto ld0  = encode("VLDI", {0, 32, 0, 0, 0});
+    auto mad  = encode("VMADD_F32", {0, 1, 2, 1}); // reads & writes V0
+    auto mov0 = encode("VMOV", {3, 0});            // reads V0 after VMADD
+    auto body = join({ld0, mad, mov0});
+    auto orig = body;
+    scheduleVectorLoopBody(body);
+    require(body == orig, "VMADD_F32 RMW dependency on vd must be preserved");
+
+    // WAR on vd: earlier reader of V4 must stay before VMULA_F32 writing V4.
+    auto use4 = encode("VADD", {5, 4, 6, 1, 7});
+    auto mula = encode("VMULA_F32", {4, 7, 8, 1});
+    auto body2 = join({use4, mula});
+    auto orig2 = body2;
+    scheduleVectorLoopBody(body2);
+    require(body2 == orig2, "VMULA_F32 WAR on vd must be preserved");
+  }
+
+  // 4. Pair-write safety for VINTLV_B32 / VMULL_U32 (writes vd and vd+1).
+  {
+    auto intlv = encode("VINTLV_B32", {4, 1, 2});    // writes V4, V5
+    auto use5  = encode("VADD", {6, 5, 3, 1, 7});    // reads V5
+    auto body = join({intlv, use5});
+    auto orig = body;
+    scheduleVectorLoopBody(body);
+    require(body == orig, "VINTLV_B32 pair write (vd+1) RAW must be preserved");
+
+    auto mull = encode("VMULL_U32", {8, 1, 2, 1});   // writes V8, V9
+    auto use9 = encode("VSHL_I32", {10, 9, 3, 1});   // reads V9
+    auto body2 = join({mull, use9});
+    auto orig2 = body2;
+    scheduleVectorLoopBody(body2);
+    require(body2 == orig2, "VMULL_U32 pair write (vd+1) RAW must be preserved");
+  }
+
+  // 5. UB load/store aliasing safety: never reorder load across store or store across store.
+  {
+    auto st0 = encode("VSTI", {0, 32, 0, 1, 0, 0});
+    auto ld1 = encode("VLDI", {4, 33, 0, 0, 0}); // distinct base reg, still conservatively ordered
+    auto body = join({st0, ld1});
+    auto orig = body;
+    scheduleVectorLoopBody(body);
+    require(body == orig, "VLDI must not hoist across earlier VSTI");
+
+    auto ld0 = encode("VLDI", {0, 32, 0, 0, 0});
+    auto st1 = encode("VSTI", {4, 33, 0, 1, 0, 0});
+    auto body2 = join({ld0, st1});
+    auto orig2 = body2;
+    scheduleVectorLoopBody(body2);
+    require(body2 == orig2, "VSTI must not move before earlier VLDI");
+  }
+
+  // 6. Per-BB scheduling (scheduleVectorBlocks) schedules within BBs and never crosses CF.
+  {
+    // BB0: two independent VLDI->VEXP chains, then SCBZI_U32_NE +5 (to BB2),
+    // BB1: two independent VLDI->VSQRT chains, then SJUMPI +2 (to SEND),
+    // BB2: VADD + SEND.
+    auto ld0  = encode("VLDI", {0, 32, 0, 0, 0});
+    auto exp0 = encode("VEXP", {1, 0, 1});
+    auto ld1  = encode("VLDI", {2, 33, 0, 0, 0});
+    auto exp1 = encode("VEXP", {3, 2, 1});
+    auto br   = encode("SCBZI_U32_NE", {64, 6}); // skips BB1 (5 words) to BB2
+    auto ld2  = encode("VLDI", {4, 34, 0, 0, 0});
+    auto sq2  = encode("VSQRT", {5, 4, 1});
+    auto ld3  = encode("VLDI", {6, 35, 0, 0, 0});
+    auto sq3  = encode("VSQRT", {7, 6, 1});
+    auto jmp  = encode("SJUMPI", {2});           // skips BB2 (1 word) to SEND
+    auto add2 = encode("VADD", {8, 1, 3, 1, 7});
+    auto send = encode("SEND", {});
+
+    auto prog = join({ld0, exp0, ld1, exp1, br, ld2, sq2, ld3, sq3, jmp, add2, send});
+    VectorScheduleStats stats;
+    scheduleVectorBlocks(prog, &stats);
+    require(stats.regionsReordered == 2, "expected both BB0 and BB1 to be reordered");
+    require(prog == join({ld0, ld1, exp0, exp1, br, ld2, ld3, sq2, sq3, jmp, add2, send}),
+            "per-BB scheduling must interleave within BBs and never cross branches");
+  }
+
+  // 7. CHISTV2 is a read-modify-write on vd: dependent CHISTV2 + VSTI must not reorder.
+  {
+    auto ch0 = encode("CHISTV2", {0, 2, 0, 0});
+    auto ch1 = encode("CHISTV2", {0, 3, 0, 0});
+    auto st0 = encode("VSTI", {0, 32, 0, 1, 1, 0});
+    auto send = encode("SEND", {});
+    unchanged(join({ch0, ch1, st0, send}));
+  }
+
+  // 8. Direction #2: Realistic Ascend 950DT Vector latencies prioritize longer
+  //    VEXP/VSQRT (16c) + VGATHER (14c) chains over short VADD (4c) chains,
+  //    while strictly preserving UB load/store and SCBZI boundaries.
+  {
+    auto add0 = encode("VADD", {10, 11, 12, 1, 7});
+    auto add1 = encode("VADD", {13, 10, 14, 1, 7});
+    auto gath = encode("VGATHERB", {0, 32, 1, 1});
+    auto exp0 = encode("VEXP", {2, 0, 1});
+    auto br   = encode("SCBZI_U32_NE", {64, 2});
+    auto st0  = encode("VSTI", {2, 33, 0, 1, 0, 0});
+    auto send = encode("SEND", {});
+    auto prog = join({add0, add1, gath, exp0, br, st0, send});
+    scheduleVectorBlocks(prog);
+    auto first = decode({prog.begin(), prog.begin() + 4}, Domain::Vector);
+    auto atBr  = decode({prog.begin() + 16, prog.begin() + 20}, Domain::Vector);
+    auto atSt  = decode({prog.begin() + 20, prog.begin() + 24}, Domain::Vector);
+    require(first.opcode == "VGATHERB",
+            "high-latency VGATHERB->VEXP chain must fire before short independent VADD chain");
+    require(atBr.opcode == "SCBZI_U32_NE" && atSt.opcode == "VSTI",
+            "SCBZI branch and post-branch VSTI must stay strictly in place");
+  }
+
   std::cout << "VF scheduling checks passed\n";
 }

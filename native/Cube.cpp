@@ -36,6 +36,8 @@ CubeOp cubeOp(llvm::StringRef name) {
       name=="LOAD.L1.TO.L0A.2Dv2.s8") return CubeOp::LoadA8;
   if (name=="LOAD.L1.TO.L0B.2Dv2.e4m3" || name=="LOAD.L1.TO.L0B.2Dv2.e5m2" ||
       name=="LOAD.L1.TO.L0B.2Dv2.s8") return CubeOp::LoadB8;
+  if (name=="LOAD.L1.TO.L0A.2Dv2.e2m1x2") return CubeOp::LoadA4;
+  if (name=="LOAD.L1.TO.L0B.2Dv2.e2m1x2") return CubeOp::LoadB4;
   if (name=="MAD.s8.c310") return CubeOp::MadS8;
   if (name=="FIX.L0C.TO.UB.f32.EXT") return CubeOp::FixToUBFP32;
   return CubeOp::Other;

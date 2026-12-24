@@ -1,4 +1,5 @@
 #pragma once
+#include "Schedule.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,15 +45,18 @@ struct MachineFunction {
   }
 };
 
-void simplify(MachineFunction&, bool reuseCubeDescriptors = false);
+void simplify(MachineFunction&, bool reuseCubeDescriptors = false, bool spillSafe = false);
+void prunePrologue(MachineFunction&);
 std::vector<unsigned> rematerializeScalars(MachineFunction&);
-std::vector<unsigned> allocate(const MachineFunction&);
+std::vector<unsigned> allocate(const MachineFunction&, bool optRegalloc = false);
+std::vector<unsigned> spillAndAllocate(MachineFunction&, uint64_t& stackFrameSize, bool optRegalloc = false, bool optRegallocSplit = false);
 void patchLiterals(MachineFunction&, const std::vector<unsigned>&);
 void prefetchFrameLoads(MachineFunction&, const std::vector<unsigned>&);
 void reuseFrameLoads(MachineFunction&, std::vector<unsigned>&);
 void coalesceScalarCopies(MachineFunction&, const std::vector<unsigned>&);
 void forwardRebuilt(MachineFunction&,const std::vector<unsigned>&);
 void pruneWordExtensions(MachineFunction&, const std::vector<unsigned>&);
+void optimizeScalarPostRA(MachineFunction&, const std::vector<unsigned>&, bool optConstReuse = false, uint64_t spillBase = ~uint64_t(0));
 void schedule(MachineFunction&, const std::vector<unsigned>&, bool overlapParams = false);
-Bytes assemble(const MachineFunction&, const std::vector<unsigned>&);
+Bytes assemble(const MachineFunction&, const std::vector<unsigned>&, bool relaxLongBranches = false);
 }

@@ -15,7 +15,8 @@ std::vector<uint8_t> emitElf(
     const std::string& name, const std::vector<uint8_t>& code,
     const std::vector<std::string>& argTypes,
     const std::vector<std::pair<std::string, std::vector<uint8_t>>>& helpers,
-    bool relocatable, const std::vector<uint8_t>& pool = {}, bool cube = false);
+    bool relocatable, const std::vector<uint8_t>& pool = {}, bool cube = false,
+    uint32_t stackSize = 0, uint32_t schedMode = 0);
 
 // Combine two standalone, position-independent native EXEC images.
 std::vector<uint8_t> emitMixedElf(const std::string& base,

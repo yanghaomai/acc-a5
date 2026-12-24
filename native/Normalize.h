@@ -13,7 +13,7 @@ std::string normalizeIR(const std::string& text);
 
 // Run on a verified entry. Unknown or escaping stack slots are left intact.
 bool simplifyEmptyTripTest(llvm::Function& fn);
-void simplifyFrame(llvm::Function& fn);
+void simplifyFrame(llvm::Function& fn, bool unrollCubeLoops = true);
 void mergeUbInitializers(llvm::Function& fn);
 
 }  // namespace a5

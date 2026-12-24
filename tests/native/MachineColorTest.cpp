@@ -5,9 +5,10 @@
 
 using namespace a5;
 
-static void require(bool condition) {
-  if (!condition) throw std::runtime_error("invalid CFG register allocation");
+static void requireAt(bool condition, int line) {
+  if (!condition) throw std::runtime_error("invalid CFG register allocation at line " + std::to_string(line));
 }
+#define require(cond) requireAt((cond), __LINE__)
 
 static void reject(const MachineFunction& fn) {
   try { allocate(fn); }
@@ -659,9 +660,587 @@ static void testCopyChains() {
   require(removed>0);
 }
 
+static void testOptimizeScalarPostRA() {
+  // Verify global known-u32 ZEROEXT pruning, frame-load CSE, and forward copy
+  // propagation on a MachineFunction with rebuiltGroups == false.
+  MachineFunction fn;
+  auto a = fn.temp(), b = fn.temp(), c = fn.temp(), d = fn.temp();
+  std::vector<unsigned> regs{1, 2, 3, 4};
+  fn.emit("LD_IO", {a, 0, 40, 3});
+  fn.body.back().frameArgument = true;
+  fn.emit("MOVI", {b, 7});
+  fn.emit("ZEROEXT", {b, b, 2});     // redundant: MOVI already known-u32
+  fn.emit("ZEROEXT", {c, b, 2});     // becomes copy, forwarded into OR & deleted
+  fn.emit("OR", {d, c, b});          // OR of two known-u32 -> known-u32
+  fn.emit("ZEROEXT", {d, d, 2});     // redundant: OR of two known-u32
+  fn.emit("LD_IO", {a, 0, 40, 3});   // redundant frame reload into same reg
+  fn.body.back().frameArgument = true;
+  fn.emit("ADD", {a, a, d});
+  fn.emit("END", {});
+  fn.liveOut = {a};
+  optimizeScalarPostRA(fn, regs);
+  for (const auto& ins : fn.body) require(ins.opcode != "ZEROEXT");
+  unsigned ldCount = 0;
+  for (const auto& ins : fn.body) if (ins.opcode == "LD_IO") ++ldCount;
+  require(ldCount == 1);
+  // Expected: LD_IO(a), MOVI(b), OR(d,b,b), ADD(a,a,d), END
+  require(fn.body.size() == 5);
+}
+
+static void testOptimizeScalarPostRARound2() {
+  // 1. Global backward dead-high-half ZEROEXT pruning across BBs + narrow ST_IO + AND(knownU32)
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp(), d = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4};
+    fn.emit("LD_IO", {a, 0, 16, 2});
+    fn.body.back().frameArgument = true;
+    fn.emit("ZEROEXT", {a, a, 2}); // dead high-half: only feeds narrow ST_IO and AND with MOVI
+    fn.emit("MOVI", {b, 255});
+    fn.emit("CMPI", {b, 0, 0});
+    fn.emit("JUMPCI", {1});
+    fn.body.back().symbolic = true;
+    fn.emit("AND", {c, a, b});     // b is knownU32 -> high-half of a not needed
+    fn.emit("JUMPI", {2});
+    fn.body.back().symbolic = true;
+    fn.emit("LABEL", {1});
+    fn.emit("ST_IO", {a, 29, 0, 2}); // 32-bit store -> high-half of a not needed
+    fn.emit("ADDI", {c, b, 0});
+    fn.emit("LABEL", {2});
+    fn.emit("ADDI", {d, c, 0});
+    fn.emit("END", {});
+    fn.liveOut = {d};
+    optimizeScalarPostRA(fn, regs);
+    for (const auto& ins : fn.body) require(ins.opcode != "ZEROEXT");
+  }
+
+  // 2. Global forward MOVI+MOVK reuse, algebraic ADD #0 folding, X29 spill-slot forwarding & DCE
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp(), d = fn.temp(), z = fn.temp(), x = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4, 5, 6};
+    fn.emit("MOVI", {a, 0x1234});
+    fn.emit("MOVK", {a, 0x5678, 1});
+    fn.emit("MOVI", {z, 0});
+    fn.emit("LD_IO", {x, 0, 8, 3});   // non-frame runtime value in x
+    fn.emit("ST_IO", {x, 29, 32, 3}); // store x to X29+32
+    fn.emit("MOVI", {b, 0x1234});     // redundant 2-insn constant rebuild -> ADDI b, a, 0 -> forwarded
+    fn.emit("MOVK", {b, 0x5678, 1});
+    fn.emit("LD_IO", {c, 29, 32, 3}); // X29 reload -> forwarded from x
+    fn.emit("ADD", {d, b, z});        // ADD with known 0 -> ADDI d, b, 0
+    fn.emit("ADD", {d, d, c});        // becomes ADD d, a, x
+    fn.emit("END", {});
+    fn.liveOut = {d};
+    optimizeScalarPostRA(fn, regs);
+    unsigned movkCount = 0, ldCount = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "MOVK") ++movkCount;
+      if (ins.opcode == "LD_IO") ++ldCount;
+    }
+    require(movkCount == 1);
+    require(ldCount == 1); // only the initial LD_IO(x), X29 reload eliminated
+  }
+
+  // 3. Forward dead-src RMW copy coalescing (ADDI dst, src, #0; SHLI dst, #3; ADD ...)
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3};
+    fn.emit("LD_IO", {a, 0, 8, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("LABEL", {1}); // block boundary prevents backward coalescing into LD_IO
+    fn.emit("ADDI", {b, a, 0}); // a is dead after this copy!
+    fn.emit("SHLI", {b, 3, 3});
+    fn.emit("ADD", {c, b, b});
+    fn.emit("END", {});
+    fn.liveOut = {c};
+    optimizeScalarPostRA(fn, regs);
+    for (const auto& ins : fn.body) require(ins.opcode != "ADDI");
+  }
+
+  // 4. X29 spill-slot alias safety: non-X29 store invalidates X29 reload forwarding
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), ptr = fn.temp(), c = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3};
+    fn.emit("MOVI", {a, 42});
+    fn.emit("ADDI", {ptr, 29, 16});
+    fn.emit("ST_IO", {a, 29, 16, 3});
+    fn.emit("ST_IO", {a, ptr, 0, 3}); // indirect store may alias X29+16!
+    fn.emit("LD_IO", {c, 29, 16, 3}); // MUST NOT be eliminated!
+    fn.emit("END", {});
+    fn.liveOut = {c};
+    optimizeScalarPostRA(fn, regs);
+    unsigned ldCount = 0;
+    for (const auto& ins : fn.body) if (ins.opcode == "LD_IO") ++ldCount;
+    require(ldCount == 1);
+  }
+}
+
+static void testOptRegallocRound3() {
+  // 1. Move-affinity coalescing hints in allocate(..., optRegalloc=true)
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp();
+    ++fn.group; fn.emit("MOVI", {a, 11});
+    ++fn.group; fn.emit("ADDI", {b, a, 0}); // a dies here -> coalesce b with a
+    ++fn.group; fn.emit("ADDI", {c, b, 0}); // b dies here -> coalesce c with b
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {c};
+    auto regs = allocate(fn, /*optRegalloc=*/true);
+    require(regs[a.value] == regs[b.value]);
+    require(regs[b.value] == regs[c.value]);
+  }
+
+  // 2. Rematerialization of 1-inst MOVI, 2-inst MOVI+MOVK, and frame-arg LD_IO X0
+  {
+    MachineFunction fn;
+    // 3 prologue rematerializable values: 1-inst MOVI, 2-inst MOVI+MOVK, and frameArgument LD_IO X0
+    auto c1 = fn.temp();
+    ++fn.group; fn.emit("MOVI", {c1, 123});
+    auto c2 = fn.temp();
+    ++fn.group; fn.emit("MOVI", {c2, 0x1111});
+    ++fn.group; fn.emit("MOVK", {c2, 0x2222, 1});
+    auto fa = fn.temp();
+    ++fn.group; fn.emit("LD_IO", {fa, 0, 64, 3});
+    fn.body.back().frameArgument = true;
+    // 26 non-rematerializable computed values (from LD_IO non-frame)
+    std::vector<Operand> live;
+    for (int i = 0; i < 26; ++i) {
+      auto v = fn.temp();
+      ++fn.group;
+      fn.emit("LD_IO", {v, 29, i * 8, 3});
+      live.push_back(v);
+    }
+    // All 29 values live simultaneously across a sequence of uses
+    auto acc = fn.temp();
+    ++fn.group; fn.emit("MOVI", {acc, 0});
+    for (auto v : live) { ++fn.group; fn.emit("ADD", {acc, acc, v}); }
+    ++fn.group; fn.emit("ADD", {acc, acc, c1});
+    ++fn.group; fn.emit("ADD", {acc, acc, c2});
+    ++fn.group; fn.emit("ADD", {acc, acc, fa});
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    MachineFunction baseFn = fn;
+    uint64_t baseFrame = 0;
+    (void)spillAndAllocate(baseFn, baseFrame, /*optRegalloc=*/false);
+
+    uint64_t optFrame = 0;
+    auto regs = spillAndAllocate(fn, optFrame, /*optRegalloc=*/true);
+    require(optFrame < baseFrame); // rematerialization avoids stack slots!
+    unsigned stCount = 0;
+    for (const auto& ins : fn.body) if (ins.opcode == "ST_IO") ++stCount;
+    require(stCount == 0); // all spilled values were rematerialized, 0 ST_IO!
+    require(regs.size() == fn.registers);
+  }
+
+  // 3. Loop-aware spill cost: hot inner-loop variable is NOT spilled ahead of cold prologue values
+  {
+    MachineFunction fn;
+    auto hot = fn.temp();
+    ++fn.group; fn.emit("LD_IO", {hot, 29, 0, 3});
+    std::vector<Operand> cold;
+    for (int i = 0; i < 29; ++i) {
+      auto v = fn.temp();
+      ++fn.group; fn.emit("LD_IO", {v, 29, (i + 1) * 8, 3});
+      cold.push_back(v);
+    }
+    // Loop using `hot`
+    ++fn.group; fn.label(10);
+    ++fn.group; fn.emit("ADDI", {hot, hot, 1});
+    ++fn.group; fn.emit("CMPI", {hot, 100, 0});
+    ++fn.group; fn.jump(10, true);
+    // Cold uses after loop
+    auto out = fn.temp();
+    ++fn.group; fn.emit("ADDI", {out, hot, 0});
+    for (auto v : cold) { ++fn.group; fn.emit("ADD", {out, out, v}); }
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {out};
+
+    uint64_t frame = 0;
+    (void)spillAndAllocate(fn, frame, /*optRegalloc=*/true);
+    // Verify no ST_IO / LD_IO spill instructions were inserted inside the loop [LABEL 10 .. JUMPCI 10].
+    bool inLoop = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LABEL" && ins.args[0].value == 10) inLoop = true;
+      if (inLoop) require(ins.opcode != "ST_IO" && ins.opcode != "LD_IO");
+      if (ins.symbolic && ins.opcode == "JUMPCI") inLoop = false;
+    }
+  }
+}
+
+static void testOptConstReuseRound3() {
+  // Simulate 64-bit scalar register values for MOVI/MOVK/ADDI/SUBI/ADD/END
+  auto simulate64 = [](const MachineFunction& fn, const std::vector<unsigned>& regs) {
+    std::array<uint64_t, 32> r{};
+    auto getR = [&](Operand o) { return o.virt ? regs.at(o.value) : unsigned(o.value); };
+    for (const auto& ins : fn.body) {
+      const auto& op = ins.opcode;
+      const auto& a = ins.args;
+      if (op == "MOVI") r[getR(a[0])] = uint64_t(a[1].value) & 0xffffULL;
+      else if (op == "MOVK") {
+        unsigned sh = 16u * unsigned(a[2].value);
+        r[getR(a[0])] = (r[getR(a[0])] & ~(0xffffULL << sh)) |
+                        ((uint64_t(a[1].value) & 0xffffULL) << sh);
+      } else if (op == "ADDI") r[getR(a[0])] = r[getR(a[1])] + uint64_t(a[2].value);
+      else if (op == "SUBI") r[getR(a[0])] = r[getR(a[1])] - uint64_t(a[2].value);
+      else if (op == "ADD") r[getR(a[0])] = r[getR(a[1])] + r[getR(a[2])];
+    }
+    return r;
+  };
+
+  auto emitConst64 = [](MachineFunction& fn, Operand dst, uint64_t v) {
+    fn.emit("MOVI", {dst, int64_t(v & 0xffffULL)});
+    for (int h = 1; h < 4; ++h) {
+      uint16_t part = uint16_t((v >> (16 * h)) & 0xffffULL);
+      if (part) fn.emit("MOVK", {dst, int64_t(part), h});
+    }
+  };
+
+  // 1. ADDI, SUBI, 2-inst ADDI+MOVK, and in-place 1-inst MOVK delta reuse
+  {
+    MachineFunction fn;
+    auto r1 = fn.temp(), r2 = fn.temp(), r3 = fn.temp(), r4 = fn.temp(), acc = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4, 5};
+    uint64_t c0 = 0x0001000200031000ULL;
+    uint64_t c1 = c0 + 128ULL;             // ADDI r2, r1, #128 (1 inst vs 4)
+    uint64_t c2 = c0 - 64ULL;              // SUBI r3, r1, #64  (1 inst vs 4)
+    uint64_t c3 = 0x0001000900031000ULL;   // ADDI r4, r1, #0 + MOVK r4, #9, #2 (2 inst vs 4)
+    uint64_t c4 = 0x0001000200039999ULL;   // in-place MOVK r1, #0x9999, #0 (1 inst vs 4)
+    emitConst64(fn, r1, c0);
+    emitConst64(fn, r2, c1);
+    emitConst64(fn, r3, c2);
+    emitConst64(fn, r4, c3);
+    fn.emit("ADD", {acc, r1, r2});
+    fn.emit("ADD", {acc, acc, r3});
+    fn.emit("ADD", {acc, acc, r4});
+    emitConst64(fn, r1, c4);
+    fn.emit("ADD", {acc, acc, r1});
+    fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    size_t beforeCount = fn.body.size();
+    auto beforeState = simulate64(fn, regs);
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/true);
+    auto afterState = simulate64(fn, regs);
+    require(afterState[5] == beforeState[5]);
+    require(fn.body.size() <= beforeCount - 10); // saved 3 + 3 + 2 + 3 = 11 instructions!
+  }
+
+  // 2. patchLiterals preserves known constants across ST_IO, CMP, LD_IO(other reg)
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp();
+    std::vector<unsigned> regs{1, 2};
+    fn.emit("MOVI", {a, 0x1000});
+    fn.emit("MOVK", {a, 0x2000, 1});
+    fn.emit("ST_IO", {a, 29, 0, 3});
+    fn.emit("CMP", {a, b, 0});
+    fn.emit("LD_IO", {b, 0, 8, 3});
+    fn.emit("MOVI", {a, 0x1000});
+    fn.emit("MOVK", {a, 0x3000, 1}); // only halfword 1 differs -> patched to single MOVK!
+    patchLiterals(fn, regs);
+    unsigned moviCount = 0;
+    for (const auto& ins : fn.body) if (ins.opcode == "MOVI") ++moviCount;
+    require(moviCount == 1);
+  }
+}
+
+static void testOptRegallocSplit() {
+  // 1. Exact CFG stack-slot reuse across two disjoint over-pressure phases.
+  {
+    MachineFunction fn;
+    auto acc = fn.temp();
+    ++fn.group; fn.emit("MOVI", {acc, 0});
+    for (int phase = 0; phase < 2; ++phase) {
+      if (phase == 1) { ++fn.group; fn.jump(101, false); }
+      ++fn.group; fn.label(100 + phase);
+      std::vector<Operand> vals;
+      for (int i = 0; i < 32; ++i) {
+        auto v = fn.temp();
+        ++fn.group; fn.emit("LD_IO", {v, 29, i * 8, 3});
+        vals.push_back(v);
+      }
+      for (auto v : vals) { ++fn.group; fn.emit("ADD", {acc, acc, v}); }
+    }
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    MachineFunction noSplit = fn;
+    uint64_t frameNoSplit = 256;
+    (void)spillAndAllocate(noSplit, frameNoSplit, /*optRegalloc=*/true, /*optRegallocSplit=*/false);
+
+    uint64_t frameSplit = 256;
+    auto regs = spillAndAllocate(fn, frameSplit, /*optRegalloc=*/true, /*optRegallocSplit=*/true);
+    require(frameSplit < frameNoSplit);
+    require(regs.size() == fn.registers);
+  }
+
+  // 2. Immutable MOV_SPR2X (BLOCKID=1, SUBBLOCKID=96) + 3-inst MOVI+MOVK+MOVK rematerialization;
+  //    mutable MOV_SPR2X (CTRL=3) is NOT rematerialized.
+  {
+    MachineFunction fn;
+    auto blkId = fn.temp(), subId = fn.temp(), c3 = fn.temp();
+    ++fn.group; fn.emit("MOV_SPR2X", {blkId, 1});
+    ++fn.group; fn.emit("MOV_SPR2X", {subId, 96});
+    ++fn.group; fn.emit("MOVI", {c3, 0x1111});
+    ++fn.group; fn.emit("MOVK", {c3, 0x2222, 1});
+    ++fn.group; fn.emit("MOVK", {c3, 0x3333, 2});
+    std::vector<Operand> live;
+    for (int i = 0; i < 26; ++i) {
+      auto v = fn.temp();
+      ++fn.group; fn.emit("LD_IO", {v, 29, i * 8, 3});
+      live.push_back(v);
+    }
+    auto acc = fn.temp();
+    ++fn.group; fn.emit("MOVI", {acc, 0});
+    for (auto v : live) { ++fn.group; fn.emit("ADD", {acc, acc, v}); }
+    ++fn.group; fn.emit("ADD", {acc, acc, blkId});
+    ++fn.group; fn.emit("ADD", {acc, acc, subId});
+    ++fn.group; fn.emit("ADD", {acc, acc, c3});
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    uint64_t frame = 256;
+    auto regs = spillAndAllocate(fn, frame, /*optRegalloc=*/true, /*optRegallocSplit=*/true);
+    unsigned stCount = 0;
+    for (const auto& ins : fn.body) if (ins.opcode == "ST_IO") ++stCount;
+    require(stCount == 0);
+    require(frame == 256);
+    require(regs.size() == fn.registers);
+  }
+
+  // 3. Loop-invariant spill promotion hoists read-only spill LD_IO out of inner loop.
+  {
+    MachineFunction fn;
+    // Prologue: 28 non-remat values live across a peak before the loop.
+    std::vector<Operand> vals;
+    for (int i = 0; i < 30; ++i) {
+      auto v = fn.temp();
+      ++fn.group; fn.emit("LD_IO", {v, 29, i * 8, 3});
+      vals.push_back(v);
+    }
+    // High-pressure region using vals[0..28] so vals[29] is spilled (or vice versa).
+    auto acc = fn.temp();
+    ++fn.group; fn.emit("MOVI", {acc, 0});
+    for (int i = 0; i < 29; ++i) {
+      ++fn.group; fn.emit("ADD", {acc, acc, vals[i]});
+    }
+    // Inner loop with low register pressure using vals[29] (read-only inside loop).
+    auto idx = fn.temp();
+    ++fn.group; fn.emit("MOVI", {idx, 0});
+    ++fn.group; fn.label(20);
+    ++fn.group; fn.emit("ADD", {acc, acc, vals[29]});
+    ++fn.group; fn.emit("ADDI", {idx, idx, 1});
+    ++fn.group; fn.emit("CMPI", {idx, 16, 0});
+    ++fn.group; fn.jump(20, true);
+    ++fn.group; fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    uint64_t frame = 256;
+    auto regs = spillAndAllocate(fn, frame, /*optRegalloc=*/true, /*optRegallocSplit=*/true);
+    require(regs.size() == fn.registers);
+    // Inside loop [LABEL 20 .. JUMPCI 20], there must be zero spill LD_IO [X29, >=256].
+    bool inLoop = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LABEL" && ins.args[0].value == 20) inLoop = true;
+      if (inLoop && ins.opcode == "LD_IO" && !ins.args[1].virt && ins.args[1].value == 29 &&
+          !ins.args[2].virt && ins.args[2].value >= 256) {
+        require(false);
+      }
+      if (ins.symbolic && ins.opcode == "JUMPCI") inLoop = false;
+    }
+  }
+
+  // 4. spillBase-aware optimizeScalarPostRA forwards compiler spill slots across non-X29 stores,
+  //    while still invalidating user alloca slots (< spillBase).
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), ptr = fn.temp(), c1 = fn.temp(), c2 = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4, 5};
+    fn.emit("MOV_SPR2X", {a, 1});
+    fn.emit("MOV_SPR2X", {b, 16});
+    fn.emit("ADDI", {ptr, 29, 16});
+    fn.emit("ST_IO", {a, 29, 16, 3});  // user alloca (< spillBase=64)
+    fn.emit("ST_IO", {b, 29, 64, 3});  // compiler spill slot (>= spillBase=64)
+    fn.emit("ST_IO", {a, ptr, 0, 3});  // indirect store: invalidates 16, NOT 64!
+    fn.emit("LD_IO", {c1, 29, 16, 3}); // MUST remain
+    fn.emit("LD_IO", {c2, 29, 64, 3}); // MUST be forwarded/eliminated!
+    fn.emit("END", {});
+    fn.liveOut = {c1, c2};
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/false, /*spillBase=*/64);
+    unsigned ld16 = 0, ld64 = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LD_IO" && !ins.args[1].virt && ins.args[1].value == 29) {
+        if (ins.args[2].value == 16) ++ld16;
+        if (ins.args[2].value == 64) ++ld64;
+      }
+    }
+    require(ld16 == 1 && ld64 == 0);
+  }
+}
+
+void testRound11BMachineLICMAndCopyElim() {
+  // 1. Machine-Level LICM: hoist loop-invariant MOVI+MOVK, ADDI X29, and ADDI+SHLI
+  //    into loop preheader when free physical regs exist, without clobbering live-across regs.
+  {
+    MachineFunction fn;
+    auto iv = fn.temp();      // X1
+    auto acc = fn.temp();     // X2
+    auto invSrc = fn.temp();  // X3 (read-only inside loop)
+    auto liveAcross = fn.temp(); // X4 (live across loop, MUST NOT be clobbered!)
+    auto tmp1 = fn.temp();    // X5
+    auto tmp2 = fn.temp();    // X6
+    auto tmp3 = fn.temp();    // X7
+    auto f1 = fn.temp(), f2 = fn.temp(), f3 = fn.temp(); // X8, X9, X10 (dead in loop -> free!)
+    std::vector<unsigned> regs{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+
+    fn.emit("MOVI", {iv, 0});
+    fn.emit("MOVI", {acc, 0});
+    fn.emit("MOVI", {invSrc, 7});
+    fn.emit("MOVI", {liveAcross, 99});
+    fn.emit("MOVI", {f1, 1});
+    fn.emit("MOVI", {f2, 2});
+    fn.emit("MOVI", {f3, 3});
+    fn.emit("ADD", {acc, acc, f1});
+    fn.emit("ADD", {acc, acc, f2});
+    fn.emit("ADD", {acc, acc, f3});
+    fn.label(100);
+    // Loop-invariant 2-inst MOVI+MOVK chain
+    fn.emit("MOVI", {tmp1, 16384});
+    fn.emit("MOVK", {tmp1, 1, 1});
+    fn.emit("ADD", {acc, acc, tmp1});
+    // Loop-invariant ADDI Xd, X29, #64
+    fn.emit("ADDI", {tmp2, 29, 64});
+    fn.emit("ADD", {acc, acc, tmp2});
+    // Loop-invariant ADDI+SHLI from read-only invSrc
+    fn.emit("ADDI", {tmp3, invSrc, 0});
+    fn.emit("SHLI", {tmp3, 5, 3});
+    fn.emit("ADD", {acc, acc, tmp3});
+    // Loop backedge
+    fn.emit("ADDI", {iv, iv, 1});
+    fn.emit("CMPI", {iv, 16, 0});
+    fn.jump(100, true);
+    fn.emit("ADD", {acc, acc, liveAcross});
+    fn.emit("END", {});
+    fn.liveOut = {acc};
+
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/true);
+
+    // Verify inside loop [LABEL 100 .. JUMPCI 100] there are zero MOVI/MOVK/ADDI X29/SHLI!
+    bool inLoop = false;
+    unsigned loopMovi = 0, loopMovk = 0, loopX29 = 0, loopShli = 0;
+    bool clobberedX4 = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LABEL" && ins.args[0].value == 100) inLoop = true;
+      if (inLoop) {
+        if (ins.opcode == "MOVI") ++loopMovi;
+        if (ins.opcode == "MOVK") ++loopMovk;
+        if (ins.opcode == "ADDI" && ins.args.size() == 3 && !ins.args[1].virt && ins.args[1].value == 29) ++loopX29;
+        if (ins.opcode == "SHLI") ++loopShli;
+      } else if (ins.opcode == "MOVI" || ins.opcode == "ADDI" || ins.opcode == "SHLI") {
+        // After initial MOVI liveAcross, 99, no preheader instruction may write X4.
+        if (!ins.args.empty() && ins.args[0].virt && regs[ins.args[0].value] == 4 &&
+            !(ins.opcode == "MOVI" && ins.args[1].value == 99)) {
+          clobberedX4 = true;
+        }
+      }
+      if (ins.symbolic && ins.opcode == "JUMPCI") inLoop = false;
+    }
+    require(loopMovi == 0 && loopMovk == 0 && loopX29 == 0 && loopShli == 0);
+    require(!clobberedX4);
+  }
+
+  // 2. Reverse-direction copy propagation unlocks loop-counter backward coalescing:
+  //    ADDI X9, X7, #1; ADDI X7, X9, #0; CMPI X9, #3 -> ADDI X7, X7, #1; CMPI X7, #3.
+  {
+    MachineFunction fn;
+    auto iv = fn.temp();   // X7
+    auto tmp = fn.temp();  // X9
+    std::vector<unsigned> regs{7, 9};
+    fn.emit("MOVI", {iv, 0});
+    fn.label(1);
+    fn.emit("ADDI", {tmp, iv, 1});
+    fn.emit("ADDI", {iv, tmp, 0});
+    fn.emit("CMPI", {tmp, 3, 1});
+    fn.jump(1, true);
+    fn.emit("END", {});
+    fn.liveOut = {iv};
+
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/true);
+    unsigned addi0 = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 && ins.args[2].value == 0) ++addi0;
+    }
+    require(addi0 == 0);
+  }
+
+  // 3. Global CFG forward copy propagation across branch + DCE deletes ADDI #0.
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp(), d = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4};
+    fn.emit("MOV_SPR2X", {a, 1});
+    fn.emit("MOV_SPR2X", {c, 16});
+    fn.emit("ADDI", {b, a, 0});
+    fn.emit("CMPI", {c, 0, 0});
+    fn.jump(2, true);
+    fn.emit("ADDI", {d, b, 5});
+    fn.jump(3, false);
+    fn.label(2);
+    fn.emit("ADDI", {d, b, 9});
+    fn.label(3);
+    fn.emit("END", {});
+    fn.liveOut = {d};
+
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/true);
+    unsigned addi0 = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 && ins.args[2].value == 0) ++addi0;
+    }
+    require(addi0 == 0);
+  }
+
+  // 4. Regression: reverse copy prop MUST stop at an instruction that both reads
+  //    and writes src (e.g. ADDI X13, X15, #0; ADD X15, X16, X15; ST_IO X14, [X15])
+  //    so subsequent uses of the NEW src are never rewritten to dst!
+  {
+    MachineFunction fn;
+    auto base = fn.temp(); // X16
+    auto idx = fn.temp();  // X15
+    auto copy = fn.temp(); // X13
+    auto val = fn.temp();  // X14
+    std::vector<unsigned> regs{16, 15, 13, 14};
+    fn.emit("ADDI", {base, 29, 664});
+    fn.emit("MOV_SPR2X", {idx, 1});
+    fn.emit("MOV_SPR2X", {val, 16});
+    fn.emit("ADDI", {copy, idx, 0});
+    fn.emit("ADD", {idx, base, idx});
+    fn.emit("ST_IO", {val, idx, 0, 0});
+    fn.emit("END", {});
+    fn.liveOut = {copy};
+
+    optimizeScalarPostRA(fn, regs, /*optConstReuse=*/true);
+    bool foundAdd = false, foundStWithIdx = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADD") foundAdd = true;
+      if (ins.opcode == "ST_IO" && ins.args.size() >= 2 && regs[ins.args[1].value] == 15)
+        foundStWithIdx = true;
+    }
+    require(foundAdd && foundStWithIdx);
+  }
+}
+
 int main() {
   testCopyChains();
   testCoalesceScalarCopies();
+  testOptimizeScalarPostRA();
+  testOptimizeScalarPostRARound2();
+  testOptRegallocRound3();
+  testOptRegallocSplit();
+  testOptConstReuseRound3();
+  testRound11BMachineLICMAndCopyElim();
   testFrameReuse();
   testEarlyFrame();
   testLiteralPatches();
