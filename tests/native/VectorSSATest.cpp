@@ -932,6 +932,140 @@ int main() try {
     check(vloopLen == 13, "sum5_licm VLOOPV2 body should be exactly 13 vector ops (6 VLDI + 5 VADD + 1 VCVT + 1 VSTI)");
     check(smovkZero == 0, "sum5_licm must elide redundant SMOVK #0, #1 for 32768");
   }
+
+  {
+    // 3. Branchless vector select i1 inside a loop -> VLOOPV2 with 0 branches.
+    auto selMod = llvm::parseAssemblyString(R"(
+      declare <256 x i1> @llvm.hivm.pset.b32(i32)
+      declare <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6), i32, i32, i32)
+      declare <64 x float> @llvm.hivm.vmul.s.x.v64f32(<64 x float>, <64 x float>, <256 x i1>)
+      declare void @llvm.hivm.vstsx1.v64f32(<64 x float>, ptr addrspace(6), i32, i32, i32, <256 x i1>)
+      define internal void @loop_vsel(ptr addrspace(6) %dst, ptr addrspace(6) %src, ptr addrspace(6) %w) {
+      entry:
+        %p = call <256 x i1> @llvm.hivm.pset.b32(i32 0)
+        %w0 = call <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6) %w, i32 0, i32 0, i32 0)
+        %w1p = getelementptr inbounds float, ptr addrspace(6) %w, i64 64
+        %w1 = call <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6) %w1p, i32 0, i32 0, i32 0)
+        br label %loop
+      loop:
+        %iv = phi i16 [ 0, %entry ], [ %ivn, %loop ]
+        %is0 = icmp eq i16 %iv, 0
+        %wv = select i1 %is0, <64 x float> %w0, <64 x float> %w1
+        %iv64 = zext i16 %iv to i64
+        %off = shl nuw nsw i64 %iv64, 6
+        %sp = getelementptr inbounds float, ptr addrspace(6) %src, i64 %off
+        %x = call <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6) %sp, i32 0, i32 0, i32 0)
+        %y = call <64 x float> @llvm.hivm.vmul.s.x.v64f32(<64 x float> %x, <64 x float> %wv, <256 x i1> %p)
+        %dp = getelementptr inbounds float, ptr addrspace(6) %dst, i64 %off
+        call void @llvm.hivm.vstsx1.v64f32(<64 x float> %y, ptr addrspace(6) %dp, i32 0, i32 0, i32 0, <256 x i1> %p)
+        %ivn = add nuw nsw i16 %iv, 1
+        %done = icmp eq i16 %ivn, 8
+        br i1 %done, label %exit, label %loop
+      exit:
+        ret void
+      }
+    )", diag, context);
+    check(bool(selMod), "invalid loop_vsel fixture");
+    a5::VFOptions opts;
+    opts.optVfCfg = true;
+    opts.foldMemOffsets = true;
+    auto* fn = selMod->getFunction("loop_vsel");
+    auto [code, _slots] = a5::lowerVectorCFG(*fn, {0u, 4096u, 8192u}, nullptr, opts);
+    unsigned vloopCnt = 0, brCnt = 0, vselCnt = 0;
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      auto d = a5::decode({code.begin() + i, code.begin() + i + 4}, a5::Domain::Vector);
+      if (d.opcode == "VLOOPV2") ++vloopCnt;
+      if (d.opcode.rfind("SCBZ", 0) == 0 || d.opcode.rfind("SJUMP", 0) == 0) ++brCnt;
+      if (d.opcode == "VSEL") ++vselCnt;
+    }
+    check(vloopCnt == 1, "loop_vsel should lower branchless select loop to VLOOPV2");
+    check(brCnt == 0, "loop_vsel must emit 0 branches");
+    check(vselCnt >= 1, "loop_vsel should emit VSEL");
+  }
+
+  {
+    // 4. 3-level nested VLOOPV2 (Layer 0 -> Layer 2 -> Layer 1) + direct & top-level zero-trip guards.
+    auto nest3Mod = llvm::parseAssemblyString(R"(
+      declare <256 x i1> @llvm.hivm.pset.b32(i32)
+      declare <64 x float> @llvm.hivm.vdups.z.v64f32(float, <256 x i1>, i32)
+      declare <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6), i32, i32, i32)
+      declare <64 x float> @llvm.hivm.vadd.s.x.v64f32(<64 x float>, <64 x float>, <256 x i1>)
+      declare void @llvm.hivm.vstsx1.v64f32(<64 x float>, ptr addrspace(6), i32, i32, i32, <256 x i1>)
+      define internal void @nest3_guarded(ptr addrspace(6) %out, ptr addrspace(6) %src, i32 %nOuter, i32 %nInner2) {
+      entry:
+        %p = call <256 x i1> @llvm.hivm.pset.b32(i32 0)
+        %z = call <64 x float> @llvm.hivm.vdups.z.v64f32(float 0.0, <256 x i1> %p, i32 1)
+        %g0 = icmp eq i32 %nOuter, 0
+        br i1 %g0, label %exit, label %pre
+      pre:
+        %g2 = icmp eq i32 %nInner2, 0
+        br label %outer
+      outer:
+        %oAcc = phi <64 x float> [ %z, %pre ], [ %mAccFinal, %outer_latch ]
+        %oi = phi i32 [ 0, %pre ], [ %oin, %outer_latch ]
+        br label %mid
+      mid:
+        %mAcc = phi <64 x float> [ %oAcc, %outer ], [ %mAccFinal, %mid_latch ]
+        %mi = phi i32 [ 0, %outer ], [ %min, %mid_latch ]
+        br label %in1
+      in1:
+        %a1 = phi <64 x float> [ %mAcc, %mid ], [ %a1n, %in1 ]
+        %k1 = phi i32 [ 0, %mid ], [ %k1n, %in1 ]
+        %off1 = shl i32 %k1, 6
+        %off1_64 = zext i32 %off1 to i64
+        %p1 = getelementptr inbounds float, ptr addrspace(6) %src, i64 %off1_64
+        %v1 = call <64 x float> @llvm.hivm.vldsx1.v64f32(ptr addrspace(6) %p1, i32 0, i32 0, i32 0)
+        %a1n = call <64 x float> @llvm.hivm.vadd.s.x.v64f32(<64 x float> %a1, <64 x float> %v1, <256 x i1> %p)
+        %k1n = add nuw nsw i32 %k1, 1
+        %d1 = icmp eq i32 %k1n, 16
+        br i1 %d1, label %mid_latch, label %in1
+      mid_latch:
+        %mAccFinal = call <64 x float> @llvm.hivm.vadd.s.x.v64f32(<64 x float> %a1n, <64 x float> %z, <256 x i1> %p)
+        %min = add nuw nsw i32 %mi, 1
+        %dm = icmp eq i32 %min, 2
+        br i1 %dm, label %between, label %mid
+      between:
+        br i1 %g2, label %outer_latch, label %in2
+      in2:
+        %a2 = phi <64 x float> [ %mAccFinal, %between ], [ %a2n, %in2 ]
+        %k2 = phi i32 [ 0, %between ], [ %k2n, %in2 ]
+        %a2n = call <64 x float> @llvm.hivm.vadd.s.x.v64f32(<64 x float> %a2, <64 x float> %z, <256 x i1> %p)
+        %k2n = add nuw nsw i32 %k2, 1
+        %d2 = icmp eq i32 %k2n, %nInner2
+        br i1 %d2, label %outer_latch, label %in2
+      outer_latch:
+        %res = phi <64 x float> [ %mAccFinal, %between ], [ %a2n, %in2 ]
+        call void @llvm.hivm.vstsx1.v64f32(<64 x float> %res, ptr addrspace(6) %out, i32 0, i32 0, i32 0, <256 x i1> %p)
+        %oin = add nuw nsw i32 %oi, 1
+        %do = icmp eq i32 %oin, %nOuter
+        br i1 %do, label %exit, label %outer
+      exit:
+        %finalAcc = phi <64 x float> [ %z, %entry ], [ %mAccFinal, %outer_latch ]
+        call void @llvm.hivm.vstsx1.v64f32(<64 x float> %finalAcc, ptr addrspace(6) %out, i32 256, i32 0, i32 0, <256 x i1> %p)
+        ret void
+      }
+    )", diag, context);
+    check(bool(nest3Mod), "invalid nest3_guarded fixture");
+    a5::VFOptions opts;
+    opts.nestedLoops = true;
+    opts.optVfCfg = true;
+    opts.foldMemOffsets = true;
+    auto* fn = nest3Mod->getFunction("nest3_guarded");
+    auto [code, _slots] = a5::lowerVectorCFG(
+        *fn, {0u, 4096u, static_cast<const llvm::Value*>(fn->getArg(2)),
+              static_cast<const llvm::Value*>(fn->getArg(3))},
+        nullptr, opts);
+    std::vector<int64_t> layers;
+    unsigned brCnt = 0;
+    for (size_t i = 0; i + 4 <= code.size(); i += 4) {
+      auto d = a5::decode({code.begin() + i, code.begin() + i + 4}, a5::Domain::Vector);
+      if (d.opcode == "VLOOPV2") layers.push_back(d.operands[2]);
+      if (d.opcode.rfind("SCBZ", 0) == 0 || d.opcode.rfind("SJUMP", 0) == 0) ++brCnt;
+    }
+    check(layers.size() == 4 && layers[0] == 0 && layers[1] == 2 && layers[2] == 1 && layers[3] == 1,
+          "nest3_guarded should emit 4 VLOOPV2 with layers 0, 2, 1, 1");
+    check(brCnt == 0, "nest3_guarded must elide both top-level and inner zero-trip guard branches");
+  }
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

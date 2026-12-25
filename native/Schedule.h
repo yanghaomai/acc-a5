@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 
 namespace a5 {
@@ -21,6 +22,9 @@ struct ScheduleOptions {
   // Aggressive pipe scheduling: prioritize Cube (M), FIX, and MTE3 pipe launches,
   // enlarge scheduling window (64 -> 128) and scalar-wait hoist lookahead (32 -> 64).
   bool optPipeSched = false;
+  // Compiler-private positive-offset X29 register spill base (offsets >= spillBase
+  // are disjoint from user allocas and all GM/L1/L0/UB PipeOps).
+  uint64_t spillBase = ~uint64_t(0);
 };
 
 struct ScheduleStats {

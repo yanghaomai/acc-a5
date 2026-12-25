@@ -168,10 +168,11 @@ bool isPureScalarOrControl(const Instruction& inst) {
     return true;
   static const std::set<std::string> pure = {
     "MOVI", "MOVK", "SHLI", "SHRI", "SHL", "SHR", "SBITSET0", "SBITSET1",
+    "INSERT", "INSERTI",
     "ADDI", "SUBI", "MULI", "SIGNEXT", "ZEROEXT", "NOT", "NEG", "ABS",
     "CONV", "SBCNT0", "SBCNT1", "CLZ", "ADD", "SUB", "MUL", "AND", "OR",
     "XOR", "MAX", "MIN", "SEL", "CMP", "CMPI", "MOV_SPR2X", "MOVEMASK",
-    "DC_PRELOADI", "DC_PRELOAD", "SADD", "SSUB", "SMUL", "DIV", "REM", "UDIV",
+    "DC_PRELOADI", "DC_PRELOAD", "PRELOAD", "SADD", "SSUB", "SMUL", "DIV", "REM", "UDIV",
     "UREM", "SDIV", "SREM", "FADD", "FSUB", "FMUL", "FDIV", "FMAX", "FMIN",
     "FABS", "FNEG", "FCMP", "FCVT", "FSQRT"
   };
@@ -333,7 +334,7 @@ void stepForward(const Instruction& inst, bool inCall, FwdState& s) {
     // Invalidate regSignaled if this scalar op defines args[0].
     if (!inst.args.empty() && op != "LABEL" && op != "NOP" &&
         op != "JUMPI" && op != "JUMPCI" && op != "DC_PRELOADI" &&
-        op != "DC_PRELOAD" && op.rfind("CMP", 0) != 0) {
+        op != "DC_PRELOAD" && op != "PRELOAD" && op.rfind("CMP", 0) != 0) {
       invalidateRegKey(s, encodeRegKey(inst.args[0]));
     }
     return;
@@ -792,7 +793,8 @@ EnvStatsReporter& envStats() {
 
 } // namespace
 
-void downgradeBarAll(MachineFunction& fn, BarDowngradeStats* stats) {
+void downgradeBarAll(MachineFunction& fn, BarDowngradeStats* stats,
+                     bool narrowMte3Bar) {
   BarDowngradeStats local;
   for (const auto& inst : fn.body) {
     if (isBarAll(inst)) ++local.barAllTotal;
@@ -921,6 +923,72 @@ void downgradeBarAll(MachineFunction& fn, BarDowngradeStats* stats) {
     }
     fn.body.swap(rebuilt);
     break;
+  }
+
+  // Phase 3 (opt-in via --opt-narrow-mte3-bar):
+  //   a) If BAR.ALL is immediately followed (skipping pure scalar ops) by
+  //      BAR.MTE3 in the same basic block:
+  //        - if only MTE3 is in-flight before BAR.ALL, downgrade BAR.ALL -> BAR.MTE3
+  //          and elide the duplicate BAR.MTE3;
+  //        - otherwise keep BAR.ALL and elide the redundant trailing BAR.MTE3.
+  //   b) If only MTE3 is in-flight before BAR.ALL (inFlight == kPipeMTE3) and
+  //      the next non-pure-scalar op in the same basic block is
+  //      SET_INTRA_BLOCK*.MTE3 or SET_CROSS_CORE.MTE3, downgrade BAR.ALL -> BAR.MTE3.
+  if (narrowMte3Bar) {
+    CFG cfg = buildCFG(fn);
+    if (cfg.valid) {
+      DataflowResult df = solveDataflow(fn, cfg);
+      const size_t n = fn.body.size();
+      std::vector<bool> erase(n, false);
+      for (const auto& blk : cfg.blocks) {
+        for (size_t i = blk.begin; i < blk.end; ++i) {
+          if (erase[i] || !isBarAll(fn.body[i]) || cfg.inCall[i]) continue;
+          // Scan forward in the same basic block past pure scalar ops.
+          size_t nextIdx = blk.end;
+          for (size_t j = i + 1; j < blk.end; ++j) {
+            if (erase[j]) continue;
+            if (cfg.inCall[j]) break;
+            const auto& nj = fn.body[j];
+            if (isPureScalarOrControl(nj) && !nj.symbolic && nj.opcode != "LABEL")
+              continue;
+            nextIdx = j;
+            break;
+          }
+          if (nextIdx >= blk.end) continue;
+          const auto& nextInst = fn.body[nextIdx];
+          int barPipe = -1;
+          bool onlyMte3Async =
+              (df.inFlightBefore[i] & (kAsyncPipes | kPipeDev | kPipeSync)) == kPipeMTE3;
+          if (isSinglePipeBar(nextInst, barPipe) && barPipe == 5) {
+            // BAR.ALL ... BAR.MTE3 in same BB with no intervening MTE3 op.
+            if (onlyMte3Async) {
+              fn.body[i].args[0] = Operand(isaPipeFromDense(5));
+              erase[nextIdx] = true;
+              ++local.barAllToSinglePipe;
+            } else {
+              // BAR.ALL already drains MTE3; trailing BAR.MTE3 is redundant.
+              erase[nextIdx] = true;
+            }
+            continue;
+          }
+          int syncPipe = -1;
+          int syncKind = parseInterCoreSync(nextInst, syncPipe);
+          if (syncKind == 1 && syncPipe == 5 && onlyMte3Async) {
+            fn.body[i].args[0] = Operand(isaPipeFromDense(5));
+            ++local.barAllToSinglePipe;
+          }
+        }
+      }
+      bool anyErased = false;
+      for (bool e : erase) if (e) { anyErased = true; break; }
+      if (anyErased) {
+        std::vector<Instruction> out;
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+          if (!erase[i]) out.push_back(std::move(fn.body[i]));
+        fn.body.swap(out);
+      }
+    }
   }
 
   for (const auto& inst : fn.body) {

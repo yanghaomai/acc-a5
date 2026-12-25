@@ -197,7 +197,7 @@ def main(compiler: str):
         src2.write_text(NESTED_VF_IR)
         out_vf = p / "nested_vf.elf"
         r = subprocess.run(
-            [compiler, "-O2", "--nested-vf-loops", "--kernel", "nested_vf_kernel", str(src2), "-o", str(out_vf)],
+            [compiler, "-O2", "--nested-vf-loops", "--opt-vf-vag", "--kernel", "nested_vf_kernel", str(src2), "-o", str(out_vf)],
             capture_output=True, text=True,
         )
         assert r.returncode == 0, r.stderr
@@ -209,6 +209,13 @@ def main(compiler: str):
             return ((w >> 9) & 1) | (((w >> 7) & 1) << 1) | (((w >> 6) & 1) << 2) | (((w >> 5) & 1) << 3)
         layers = [vloop_layer(w) for w in vloops]
         assert 2 in layers and 1 in layers, f"expected VLOOPV2 layers 2 and 1, got {layers}"
+        # Verify 2D hardware address generators (VAG + VLD/VST) are emitted for the nested loop.
+        vags = [w for w in w_vf if (w & 0xC000007F) == 0xC000001D]
+        vlds = [w for w in w_vf if (w & 0xC007C03F) == 0x00000008]
+        vsts = [w for w in w_vf if (w & 0xC007C0C3) == 0x40000000]
+        assert len(vags) >= 1 and len(vlds) >= 1 and len(vsts) >= 1, (
+            f"expected VAG + VLD + VST in nested VF loop, got vags={len(vags)} vlds={len(vlds)} vsts={len(vsts)}"
+        )
 
         # 5. CLI flag guards: all new flags reject -O0
         for flag in ("--prune-prologue", "--nested-vf-loops", "--remat-frame-args",
@@ -376,6 +383,60 @@ attributes #0 = { "target-cpu"="dav-c310-vec" }
             if (w & 0xC00001BF) == 0xC000000E and ((w >> 9) & 0xFFFF) == 0xFFFF and ((w >> 6) & 1) == 1
         ]
         assert smovk_ffff, "expected SMOVK #65535 for -1 (0xffffffff) in CFG VF"
+
+        # 9. Wave-3C: --opt-lsr strength-reduces strided GEP shifts in counted loops,
+        #    and --opt-ldp-stp pairs adjacent in-range LD_IO/ST_IO into LDP/STP.
+        lsr_ir = """\
+target datalayout = "e-i1:8:32-i8:8:32-i16:16:32-i64:64-f16:16:32-v16:16-v32:32-n8:16:32:64-S64"
+target triple = "hiipu64-hisilicon-cce"
+
+define dso_local cc73 void @lsr_ldp_k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i64 %n) #0 {
+entry:
+  %v0 = load i64, ptr addrspace(1) %a, align 8
+  %p1 = getelementptr inbounds i8, ptr addrspace(1) %a, i64 8
+  %v1 = load i64, ptr addrspace(1) %p1, align 8
+  %init = add i64 %v0, %v1
+  br label %loop
+
+loop:
+  %k = phi i64 [ 0, %entry ], [ %knext, %loop ]
+  %acc = phi i64 [ %init, %entry ], [ %acc2, %loop ]
+  %off = shl i64 %k, 7
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %b, i64 %off
+  %val = load i64, ptr addrspace(1) %pa, align 8
+  %acc2 = add i64 %acc, %val
+  %knext = add nuw nsw i64 %k, 1
+  %done = icmp eq i64 %knext, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  store i64 %acc2, ptr addrspace(1) %out, align 8
+  %o1 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 8
+  store i64 %init, ptr addrspace(1) %o1, align 8
+  ret void
+}
+
+attributes #0 = { "target-cpu"="dav-c310-vec" }
+"""
+        src6 = p / "lsr_ldp.ll"
+        src6.write_text(lsr_ir)
+        out6_base = p / "lsr_ldp_base.elf"
+        out6_opt = p / "lsr_ldp_opt.elf"
+        for out_p, extra in [(out6_base, []), (out6_opt, ["--opt-lsr", "--opt-ldp-stp"])]:
+            r = subprocess.run(
+                [compiler, "-O2", "--opt-scalar-postra", "--kernel", "lsr_ldp_k", str(src6), "-o", str(out_p)] + extra,
+                capture_output=True, text=True,
+            )
+            assert r.returncode == 0, r.stderr
+        ws6_base = text_words(out6_base)
+        ws6_opt = text_words(out6_opt)
+        # SHLI: base=0x02000200, mask=0xff01ffc0 -> check fewer SHLI with --opt-lsr
+        shli_base = sum(1 for w in ws6_base if (w & 0xFF01FFC0) == 0x02000200)
+        shli_opt = sum(1 for w in ws6_opt if (w & 0xFF01FFC0) == 0x02000200)
+        assert shli_opt < shli_base, f"expected --opt-lsr to reduce SHLI ({shli_base} -> {shli_opt})"
+        # LDP: (w & 0xFE000001) == 0x0C000000
+        ldp_opt = sum(1 for w in ws6_opt if (w & 0xFE000001) == 0x0C000000)
+        assert ldp_opt >= 1, f"expected LDP>=1 with --opt-ldp-stp, got ldp={ldp_opt}"
 
     print("OK: opt-passes passed")
 

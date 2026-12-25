@@ -228,9 +228,10 @@ Effects effects(const std::string& op) {
     {"MAX",{7,1}}, {"MIN",{7,1}}, {"LD",{7,1}}, {"LDP",{7,3}},
     {"MOVK",{1,0}}, {"SHLI",{1,0}}, {"SHRI",{1,0}}, {"SHL",{3,0}},
     {"SHR",{3,0}}, {"SBITSET0",{3,0}}, {"SBITSET1",{3,0}},
-    {"CMP",{3,0}}, {"CMPI",{1,0}}, {"SEL",{7,1}}, {"ST",{7,0}}, {"ST_IO",{3,0}},
+    {"INSERT",{3,0}}, {"INSERTI",{1,0}},
+    {"CMP",{3,0}}, {"CMPI",{1,0}}, {"SEL",{7,1}}, {"ST",{7,0}}, {"ST_IO",{3,0}}, {"STP",{7,0}},
     {"ST_DEV",{3,0}}, {"STI_IO_B32",{2,0}}, {"PUSH_PB",{15,0}},
-    {"MOV_X2SPR",{2,0}}, {"MOVEMASK",{2,0}}, {"VF",{1,0}}, {"DCCI",{1,0}}, {"DC_PRELOADI",{1,0}},
+    {"MOV_X2SPR",{2,0}}, {"MOVEMASK",{2,0}}, {"VF",{1,0}}, {"DCCI",{1,0}}, {"DC_PRELOADI",{1,0}}, {"PRELOAD",{3,0}},
     {"SET_FLAG",{4,0}}, {"WAIT_FLAG",{4,0}}, {"SET_FLAG_V",{2,0}},
     {"WAIT_FLAG_V",{2,0}}, {"SET_CROSS_CORE",{2,0}},
     {"WAIT_FLAG_DEV",{2,0}}, {"WAIT_FLAG_DEV_V",{1,0}},
@@ -442,30 +443,32 @@ struct FastCFG {
   }
 };
 
+struct CopyEdge {
+  unsigned u;
+  unsigned v;
+  unsigned weight;
+};
+
 struct DSaturItem {
   unsigned sat;
   unsigned deg;
+  unsigned affWeight;
   unsigned v;
   bool operator<(const DSaturItem& o) const {
     if (sat != o.sat) return sat < o.sat;
     if (deg != o.deg) return deg < o.deg;
+    if (affWeight != o.affWeight) return affWeight < o.affWeight;
     return v > o.v; // smaller v has higher priority
   }
 };
 
-bool dsaturColor(unsigned count,
-                 const std::vector<uint8_t>& isActive,
-                 std::vector<std::vector<unsigned>>& adj,
-                 const std::vector<std::vector<unsigned>>& affinity,
-                 bool optRegalloc,
-                 std::vector<unsigned>& phys,
-                 unsigned& failedV) {
-  for (auto& nb : adj) {
-    if (nb.size() > 1) {
-      std::sort(nb.begin(), nb.end());
-      nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
-    }
-  }
+bool dsaturColorCore(unsigned count,
+                     const std::vector<uint8_t>& isActive,
+                     const std::vector<std::vector<unsigned>>& adj,
+                     const std::vector<std::vector<std::pair<unsigned, unsigned>>>& affinity,
+                     bool optRegalloc,
+                     std::vector<unsigned>& phys,
+                     unsigned& failedV) {
   phys.assign(count, 0);
   std::vector<uint32_t> forbidden(count, 0);
   std::vector<uint8_t> colored(count, 0);
@@ -474,10 +477,18 @@ bool dsaturColor(unsigned count,
     for (unsigned w : adj[count + i])
       if (w < count) forbidden[w] |= bit;
   }
+  std::vector<unsigned> totalAff(count, 0);
+  if (optRegalloc && affinity.size() >= count) {
+    for (unsigned v = 0; v < count; ++v) {
+      unsigned sum = 0;
+      for (const auto& [u, w] : affinity[v]) sum += w;
+      totalAff[v] = sum;
+    }
+  }
   std::priority_queue<DSaturItem> pq;
   for (unsigned v = 0; v < count; ++v) {
     if (isActive[v]) {
-      pq.push({unsigned(__builtin_popcount(forbidden[v])), unsigned(adj[v].size()), v});
+      pq.push({unsigned(__builtin_popcount(forbidden[v])), unsigned(adj[v].size()), totalAff[v], v});
     }
   }
   while (!pq.empty()) {
@@ -488,13 +499,14 @@ bool dsaturColor(unsigned count,
     unsigned curSat = unsigned(__builtin_popcount(forbidden[v]));
     if (top.sat != curSat) continue;
     unsigned r = 0;
-    if (optRegalloc && !affinity[v].empty()) {
+    if (optRegalloc && v < affinity.size() && !affinity[v].empty()) {
       std::array<unsigned, 29> pref{};
-      unsigned bestCount = 0;
-      for (unsigned u : affinity[v]) {
+      unsigned bestWeight = 0;
+      for (const auto& [u, w] : affinity[v]) {
         unsigned c = (u >= count) ? (u - count + 1) : phys[u];
         if (c >= 1 && c <= 28 && !(forbidden[v] & (1u << c))) {
-          if (++pref[c] > bestCount) { bestCount = pref[c]; r = c; }
+          pref[c] += w;
+          if (pref[c] > bestWeight) { bestWeight = pref[c]; r = c; }
         }
       }
     }
@@ -513,11 +525,169 @@ bool dsaturColor(unsigned count,
       if (w < count && !colored[w] && !(forbidden[w] & bit)) {
         forbidden[w] |= bit;
         if (isActive[w])
-          pq.push({unsigned(__builtin_popcount(forbidden[w])), unsigned(adj[w].size()), w});
+          pq.push({unsigned(__builtin_popcount(forbidden[w])), unsigned(adj[w].size()), totalAff[w], w});
       }
     }
   }
   return true;
+}
+
+bool dsaturColor(unsigned count,
+                 const std::vector<uint8_t>& isActive,
+                 std::vector<std::vector<unsigned>>& adj,
+                 const std::vector<std::vector<std::pair<unsigned, unsigned>>>& affinity,
+                 bool optRegalloc,
+                 std::vector<unsigned>& phys,
+                 unsigned& failedV,
+                 const std::vector<CopyEdge>* copyEdges = nullptr) {
+  for (auto& nb : adj) {
+    if (nb.size() > 1) {
+      std::sort(nb.begin(), nb.end());
+      nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+    }
+  }
+
+  // Pre-coloring conservative coalescing (Briggs for virt-virt, George for
+  // precolored-virt), prioritizing highest loop-weighted copies first.
+  // Try progressively stricter tiers (all -> loop-only -> low-degree loop-only)
+  // so a single high-pressure region never discards all inner-loop coalescing.
+  if (optRegalloc && copyEdges && !copyEdges->empty()) {
+    const unsigned numV = count + 28;
+    std::vector<CopyEdge> sorted = *copyEdges;
+    for (auto& e : sorted) {
+      if (e.u > e.v) std::swap(e.u, e.v);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const CopyEdge& a, const CopyEdge& b) {
+      if (a.u != b.u) return a.u < b.u;
+      return a.v < b.v;
+    });
+    std::vector<CopyEdge> merged;
+    merged.reserve(sorted.size());
+    for (const auto& e : sorted) {
+      if (e.u == e.v) continue;
+      if (!merged.empty() && merged.back().u == e.u && merged.back().v == e.v) {
+        merged.back().weight += e.weight;
+      } else {
+        merged.push_back(e);
+      }
+    }
+    std::sort(merged.begin(), merged.end(), [](const CopyEdge& a, const CopyEdge& b) {
+      if (a.weight != b.weight) return a.weight > b.weight;
+      if (a.u != b.u) return a.u < b.u;
+      return a.v < b.v;
+    });
+
+    auto tryCoalesceTier = [&](unsigned minWeight, unsigned maxUnionDeg) -> bool {
+      std::vector<unsigned> parent(numV);
+      for (unsigned i = 0; i < numV; ++i) parent[i] = i;
+      auto findRoot = [&](unsigned x) {
+        while (parent[x] != x) {
+          parent[x] = parent[parent[x]];
+          x = parent[x];
+        }
+        return x;
+      };
+
+      std::vector<std::vector<unsigned>> curAdj = adj;
+      auto hasEdge = [&](unsigned a, unsigned b) {
+        const auto& nb = curAdj[a];
+        return std::binary_search(nb.begin(), nb.end(), b);
+      };
+      unsigned coalescedCnt = 0;
+      std::vector<unsigned> unionNb;
+      for (const auto& e : merged) {
+        if (e.weight < minWeight) break;
+        unsigned ru = findRoot(e.u);
+        unsigned rv = findRoot(e.v);
+        if (ru == rv) continue;
+        if (ru >= count && rv >= count) continue;
+        if (rv >= count) std::swap(ru, rv); // keep precolored as root
+        if (hasEdge(ru, rv)) continue;
+
+        bool safe = false;
+        if (ru >= count) {
+          // George criterion: every neighbor w of rv either interferes with ru or has degree < 28.
+          safe = true;
+          for (unsigned w : curAdj[rv]) {
+            if (w < count && curAdj[w].size() >= 28 && !hasEdge(ru, w)) {
+              safe = false;
+              break;
+            }
+          }
+        } else {
+          // Briggs criterion: fewer than 28 distinct neighbors in adj(ru) U adj(rv) have degree >= 28.
+          unionNb.clear();
+          unionNb.reserve(curAdj[ru].size() + curAdj[rv].size());
+          std::set_union(curAdj[ru].begin(), curAdj[ru].end(),
+                         curAdj[rv].begin(), curAdj[rv].end(),
+                         std::back_inserter(unionNb));
+          if (unionNb.size() > maxUnionDeg) continue;
+          unsigned highDeg = 0;
+          for (unsigned w : unionNb) {
+            if (w >= count || curAdj[w].size() >= 28) {
+              if (++highDeg >= 28) break;
+            }
+          }
+          safe = (highDeg < 28);
+        }
+        if (!safe) continue;
+
+        // Contract rv into ru.
+        parent[rv] = ru;
+        for (unsigned w : curAdj[rv]) {
+          auto& wnb = curAdj[w];
+          auto it = std::lower_bound(wnb.begin(), wnb.end(), rv);
+          if (it != wnb.end() && *it == rv) wnb.erase(it);
+          auto insIt = std::lower_bound(wnb.begin(), wnb.end(), ru);
+          if (insIt == wnb.end() || *insIt != ru) wnb.insert(insIt, ru);
+        }
+        unionNb.clear();
+        unionNb.reserve(curAdj[ru].size() + curAdj[rv].size());
+        std::set_union(curAdj[ru].begin(), curAdj[ru].end(),
+                       curAdj[rv].begin(), curAdj[rv].end(),
+                       std::back_inserter(unionNb));
+        curAdj[ru].swap(unionNb);
+        curAdj[rv].clear();
+        ++coalescedCnt;
+      }
+
+      if (!coalescedCnt) return false;
+      std::vector<uint8_t> coalActive(count, 0);
+      for (unsigned v = 0; v < count; ++v) {
+        if (!isActive[v]) continue;
+        unsigned r = findRoot(v);
+        if (r < count) coalActive[r] = 1;
+      }
+      std::vector<std::vector<std::pair<unsigned, unsigned>>> coalAff(count);
+      for (const auto& e : merged) {
+        unsigned ru = findRoot(e.u);
+        unsigned rv = findRoot(e.v);
+        if (ru == rv) continue;
+        if (ru < count) coalAff[ru].push_back({rv, e.weight});
+        if (rv < count) coalAff[rv].push_back({ru, e.weight});
+      }
+      std::vector<unsigned> coalPhys;
+      unsigned coalFailed = count;
+      if (dsaturColorCore(count, coalActive, curAdj, coalAff, true, coalPhys, coalFailed)) {
+        phys.assign(count, 0);
+        for (unsigned v = 0; v < count; ++v) {
+          if (!isActive[v]) continue;
+          unsigned r = findRoot(v);
+          phys[v] = (r >= count) ? (r - count + 1) : coalPhys[r];
+        }
+        return true;
+      }
+      return false;
+    };
+
+    if (tryCoalesceTier(1u, ~0u) ||
+        tryCoalesceTier(2u, ~0u) ||
+        tryCoalesceTier(2u, 24u)) {
+      return true;
+    }
+  }
+
+  return dsaturColorCore(count, isActive, adj, affinity, optRegalloc, phys, failedV);
 }
 
 std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,size_t>& labels,
@@ -531,7 +701,8 @@ std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,si
   cfg.regPool.reserve(n * 4);
   std::map<unsigned, std::vector<unsigned>> groups;
   std::map<unsigned, unsigned> groupSize;
-  std::vector<std::vector<unsigned>> affinity(optRegalloc ? count : 0);
+  std::vector<std::vector<std::pair<unsigned, unsigned>>> affinity(optRegalloc ? count : 0);
+  std::vector<CopyEdge> copyEdges;
   std::vector<unsigned> outputs;
   std::vector<uint8_t> isActive(count, 0);
   auto vertex = [&](Operand a) { return unsigned(a.virt ? a.value : count + a.value - 1); };
@@ -586,8 +757,41 @@ std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,si
       if (dOk && sOk) {
         unsigned dv = vertex(d), sv = vertex(s);
         if (dv != sv) {
-          if (dv < count) affinity[dv].push_back(sv);
-          if (sv < count) affinity[sv].push_back(dv);
+          copyEdges.push_back({dv, sv, 1u});
+        }
+      }
+    }
+  }
+  if (optRegalloc && !copyEdges.empty()) {
+    std::vector<int> diff(n + 1, 0);
+    for (size_t i = 0; i < n; ++i) {
+      if (cfg.insts[i].branch < i) {
+        ++diff[cfg.insts[i].branch];
+        --diff[i + 1];
+      }
+    }
+    std::vector<unsigned> loopDepth(n, 0);
+    int curDepth = 0;
+    for (size_t i = 0; i < n; ++i) {
+      curDepth += diff[i];
+      loopDepth[i] = curDepth > 0 ? unsigned(curDepth) : 0u;
+    }
+    copyEdges.clear();
+    for (size_t i = 0; i < n; ++i) {
+      const auto& ins = fn.body[i];
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 &&
+          !ins.args[2].virt && ins.args[2].value == 0) {
+        auto d = ins.args[0], s = ins.args[1];
+        bool dOk = d.virt || (d.value >= 1 && d.value <= 28);
+        bool sOk = s.virt || (s.value >= 1 && s.value <= 28);
+        if (dOk && sOk) {
+          unsigned dv = vertex(d), sv = vertex(s);
+          if (dv != sv) {
+            unsigned w = 1u << std::min(loopDepth[i], 4u);
+            copyEdges.push_back({dv, sv, w});
+            if (dv < count) affinity[dv].push_back({sv, w});
+            if (sv < count) affinity[sv].push_back({dv, w});
+          }
         }
       }
     }
@@ -617,6 +821,43 @@ std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,si
     }
   }
 
+  std::vector<int> copySrc(optRegalloc ? count : 0, -2);
+  std::vector<std::vector<unsigned>> copiesOf(optRegalloc ? count : 0);
+  if (optRegalloc) {
+    bool inCallScan = false;
+    for (size_t i = 0; i < n; ++i) {
+      const auto& ins = fn.body[i];
+      if (ins.helper >= 0) inCallScan = true;
+      const auto& node = cfg.insts[i];
+      bool isRmw = ins.opcode == "MOVK" || ins.opcode == "SHLI" || ins.opcode == "SHRI" ||
+                   ins.opcode == "SHL" || ins.opcode == "SHR" || ins.opcode == "SBITSET0" ||
+                   ins.opcode == "SBITSET1" || ins.opcode == "INSERT" || ins.opcode == "INSERTI";
+      if (isRmw && !ins.args.empty() && ins.args[0].virt) {
+        copySrc[unsigned(ins.args[0].value)] = -1;
+      }
+      bool isPureCopy = !inCallScan && ins.opcode == "ADDI" && ins.args.size() == 3 &&
+                        !ins.args[2].virt && ins.args[2].value == 0 &&
+                        ins.args[0].virt && ins.args[1].virt &&
+                        ins.args[0].value != ins.args[1].value &&
+                        groupSize[ins.group] <= 1;
+      for (uint16_t k = 0; k < node.defLen; ++k) {
+        unsigned d = cfg.regPool[node.defOff + k];
+        if (d >= count) continue;
+        if (isPureCopy && node.defLen == 1 && unsigned(ins.args[0].value) == d) {
+          int s = int(ins.args[1].value);
+          if (copySrc[d] == -2) copySrc[d] = s;
+          else if (copySrc[d] != s) copySrc[d] = -1;
+        } else {
+          copySrc[d] = -1;
+        }
+      }
+      if (ins.opcode == "VF") inCallScan = false;
+    }
+    for (unsigned v = 0; v < count; ++v) {
+      if (copySrc[v] >= 0) copiesOf[unsigned(copySrc[v])].push_back(v);
+    }
+  }
+
   SparseLiveSet live(numV);
   std::array<unsigned, 32> addedBuf;
   for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
@@ -625,6 +866,28 @@ std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,si
     const auto& blk = cfg.blocks[bi];
     for (size_t i = blk.end; i-- > blk.start;) {
       const auto& node = cfg.insts[i];
+      if (optRegalloc) {
+        const auto& ins = fn.body[i];
+        bool isRmw = ins.opcode == "MOVK" || ins.opcode == "SHLI" || ins.opcode == "SHRI" ||
+                     ins.opcode == "SHL" || ins.opcode == "SHR" || ins.opcode == "SBITSET0" ||
+                     ins.opcode == "SBITSET1" || ins.opcode == "INSERT" || ins.opcode == "INSERTI";
+        if (isRmw && !ins.args.empty() && ins.args[0].virt) {
+          unsigned d = unsigned(ins.args[0].value);
+          if (d < count && !copiesOf[d].empty()) {
+            for (unsigned cv : copiesOf[d]) {
+              if (live.has(cv)) copySrc[cv] = -1;
+            }
+          }
+        }
+        for (uint16_t k = 0; k < node.defLen; ++k) {
+          unsigned d = cfg.regPool[node.defOff + k];
+          if (d < count && !copiesOf[d].empty()) {
+            for (unsigned cv : copiesOf[d]) {
+              if (live.has(cv)) copySrc[cv] = -1;
+            }
+          }
+        }
+      }
       if (node.defLen <= 1) {
         // defSet = after U def
         if (node.defLen == 1) {
@@ -698,20 +961,39 @@ std::vector<unsigned> color(const MachineFunction& fn, const std::map<int64_t,si
     }
   }
 
+  if (optRegalloc) {
+    for (unsigned v = 0; v < count; ++v) {
+      if (copySrc[v] >= 0) {
+        unsigned s = unsigned(copySrc[v]);
+        auto& av = adj[v];
+        av.erase(std::remove(av.begin(), av.end(), s), av.end());
+        auto& as = adj[s];
+        as.erase(std::remove(as.begin(), as.end(), v), as.end());
+      }
+    }
+  }
+
   std::vector<unsigned> phys;
   unsigned failedV = count;
-  if (!dsaturColor(count, isActive, adj, affinity, optRegalloc, phys, failedV))
+  if (!dsaturColor(count, isActive, adj, affinity, optRegalloc, phys, failedV,
+                   optRegalloc ? &copyEdges : nullptr))
     pressure();
   return phys;
 }
 
 bool isReadModifyWrite(const std::string& op) {
   return op == "MOVK" || op == "SHLI" || op == "SHRI" ||
-         op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1";
+         op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1" ||
+         op == "INSERT" || op == "INSERTI";
 }
 
 bool isImmutableSpr(int64_t spr) {
   return spr == 1 || spr == 4 || spr == 9 || spr == 16 || spr == 67 || spr == 96;
+}
+
+static inline bool isDirectSpillOff(int64_t off, uint64_t spillBase) {
+  return (off < 0 && off >= -2048) ||
+         (off >= 0 && uint64_t(off) >= spillBase && off <= 2047);
 }
 
 void eliminateDeadSpillStores(MachineFunction& fn, uint64_t spillBase) {
@@ -719,14 +1001,14 @@ void eliminateDeadSpillStores(MachineFunction& fn, uint64_t spillBase) {
   if (n < 2) return;
   std::vector<uint8_t> dead(n, 0);
   bool anyDead = false;
-  std::unordered_set<uint64_t> overwritten;
-  auto isSpillSlot = [&](const Instruction& ins, const char* op, uint64_t& off) {
+  std::unordered_set<int64_t> overwritten;
+  auto isSpillSlot = [&](const Instruction& ins, const char* op, int64_t& off) {
     if (ins.opcode != op || ins.args.size() < 4 || ins.helper >= 0) return false;
     if (ins.args[1].virt || ins.args[1].value != 29) return false;
-    if (ins.args[2].virt || ins.args[2].value < 0) return false;
+    if (ins.args[2].virt) return false;
     if (ins.args[3].virt || ins.args[3].value != 3) return false;
-    off = uint64_t(ins.args[2].value);
-    return off >= spillBase && off <= 2047;
+    off = ins.args[2].value;
+    return isDirectSpillOff(off, spillBase);
   };
   for (size_t i = n; i-- > 0;) {
     const auto& ins = fn.body[i];
@@ -749,7 +1031,7 @@ void eliminateDeadSpillStores(MachineFunction& fn, uint64_t spillBase) {
       overwritten.clear();
       continue;
     }
-    uint64_t off = 0;
+    int64_t off = 0;
     if (isSpillSlot(ins, "ST_IO", off)) {
       if (overwritten.count(off)) {
         dead[i] = 1;
@@ -979,10 +1261,10 @@ void promoteLoopInvariantSpills(MachineFunction& fn, uint64_t spillBase,
           int64_t base = ins.args[1].value;
           int64_t off = ins.args[2].value;
           int64_t width = ins.args[3].value;
-          if (off < 0 || off > 2047) continue;
+          if (off < -2048 || off > 2047) continue;
           bool ok = false;
-          if (base == 29 && uint64_t(off) >= spillBase && width == 3) ok = true;
-          else if (base == 0 && ins.frameArgument && x0ReadOnly && (width == 2 || width == 3)) ok = true;
+          if (base == 29 && isDirectSpillOff(off, spillBase) && width == 3) ok = true;
+          else if (base == 0 && ins.frameArgument && x0ReadOnly && off >= 0 && (width == 2 || width == 3)) ok = true;
           if (!ok) continue;
           SlotKey key{base, off, width};
           slotLoads[key].push_back(i);
@@ -1073,35 +1355,64 @@ void promoteLoopInvariantSpills(MachineFunction& fn, uint64_t spillBase,
 } // namespace
 
 std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrameSize,
-                                       bool optRegalloc, bool optRegallocSplit) {
+                                       bool optRegalloc, bool optRegallocSplit,
+                                       uint64_t* spillBelowOut) {
   const bool optRA = optRegalloc || optRegallocSplit;
   const uint64_t origSpillBase = (stackFrameSize + 7) & ~uint64_t(7);
   uint64_t spillOffset = origSpillBase;
-  std::vector<uint64_t> directSlots; // reusable compiler spill slots with off <= 2047
+  int64_t negSpillOffset = 0; // negative direct spill slots [-8..-2048] below X29
+  std::vector<int64_t> directSlots; // reusable compiler spill slots in [-2048..2047]
   std::vector<bool> isSpillTemp(fn.registers, false);
   std::vector<uint8_t> isLiveOut(fn.registers, 0);
   for (auto a : fn.liveOut) if (a.virt) isLiveOut[unsigned(a.value)] = 1;
 
-  auto emitSpillLoad = [&](std::vector<Instruction>& out, Operand dst, uint64_t off, unsigned grp) {
-    if (off <= 2047) {
-      out.push_back({"LD_IO", {dst, 29, int64_t(off), 3}, grp});
+  auto allocNewSlot = [&]() -> int64_t {
+    if (spillOffset <= 2040) {
+      int64_t off = int64_t(spillOffset);
+      spillOffset += 8;
+      return off;
+    }
+    if (spillBelowOut && negSpillOffset - 8 >= -2048) {
+      negSpillOffset -= 8;
+      return negSpillOffset;
+    }
+    int64_t off = int64_t(spillOffset);
+    spillOffset += 8;
+    return off;
+  };
+
+  auto emitSpillLoad = [&](std::vector<Instruction>& out, Operand dst, int64_t off, unsigned grp) {
+    if (off >= -2048 && off <= 2047) {
+      out.push_back({"LD_IO", {dst, 29, off, 3}, grp});
+    } else if (off > 2047 && off <= 4095) {
+      Operand addr = fn.temp();
+      isSpillTemp.push_back(true);
+      out.push_back({"ADDI", {addr, 29, off}, grp});
+      out.push_back({"LD_IO", {dst, addr, 0, 3}, grp});
     } else {
       Operand addr = fn.temp();
       isSpillTemp.push_back(true);
-      out.push_back({"MOVI", {addr, int64_t(off & 65535)}, grp});
-      if (off >> 16) out.push_back({"MOVK", {addr, int64_t((off >> 16) & 65535), 1}, grp});
+      uint64_t uoff = uint64_t(off);
+      out.push_back({"MOVI", {addr, int64_t(uoff & 65535)}, grp});
+      if (uoff >> 16) out.push_back({"MOVK", {addr, int64_t((uoff >> 16) & 65535), 1}, grp});
       out.push_back({"ADD", {addr, 29, addr}, grp});
       out.push_back({"LD_IO", {dst, addr, 0, 3}, grp});
     }
   };
-  auto emitSpillStore = [&](std::vector<Instruction>& out, Operand src, uint64_t off, unsigned grp) {
-    if (off <= 2047) {
-      out.push_back({"ST_IO", {src, 29, int64_t(off), 3}, grp});
+  auto emitSpillStore = [&](std::vector<Instruction>& out, Operand src, int64_t off, unsigned grp) {
+    if (off >= -2048 && off <= 2047) {
+      out.push_back({"ST_IO", {src, 29, off, 3}, grp});
+    } else if (off > 2047 && off <= 4095) {
+      Operand addr = fn.temp();
+      isSpillTemp.push_back(true);
+      out.push_back({"ADDI", {addr, 29, off}, grp});
+      out.push_back({"ST_IO", {src, addr, 0, 3}, grp});
     } else {
       Operand addr = fn.temp();
       isSpillTemp.push_back(true);
-      out.push_back({"MOVI", {addr, int64_t(off & 65535)}, grp});
-      if (off >> 16) out.push_back({"MOVK", {addr, int64_t((off >> 16) & 65535), 1}, grp});
+      uint64_t uoff = uint64_t(off);
+      out.push_back({"MOVI", {addr, int64_t(uoff & 65535)}, grp});
+      if (uoff >> 16) out.push_back({"MOVK", {addr, int64_t((uoff >> 16) & 65535), 1}, grp});
       out.push_back({"ADD", {addr, 29, addr}, grp});
       out.push_back({"ST_IO", {src, addr, 0, 3}, grp});
     }
@@ -1126,7 +1437,8 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
       if (fn.body[i].group > maxGroup) maxGroup = fn.body[i].group;
     std::vector<std::vector<unsigned>> groups(maxGroup + 1);
     std::vector<unsigned> groupSize(maxGroup + 1, 0);
-    std::vector<std::vector<unsigned>> affinity(optRA ? count : 0);
+    std::vector<std::vector<std::pair<unsigned, unsigned>>> affinity(optRA ? count : 0);
+    std::vector<CopyEdge> copyEdges;
     std::vector<unsigned> outputs;
     std::vector<uint8_t> isActive(count, 0);
     std::vector<unsigned> refCount(count, 0);
@@ -1178,19 +1490,6 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
       node.defOff = uint32_t(cfg.regPool.size());
       node.defLen = dLen;
       for (uint16_t k = 0; k < dLen; ++k) cfg.regPool.push_back(tmpDef[k]);
-      if (optRA && ins.opcode == "ADDI" && ins.args.size() == 3 &&
-          !ins.args[2].virt && ins.args[2].value == 0) {
-        auto d = ins.args[0], s = ins.args[1];
-        bool dOk = d.virt || (d.value >= 1 && d.value <= 28);
-        bool sOk = s.virt || (s.value >= 1 && s.value <= 28);
-        if (dOk && sOk) {
-          unsigned dv = vertex(d), sv = vertex(s);
-          if (dv != sv) {
-            if (dv < count) affinity[dv].push_back(sv);
-            if (sv < count) affinity[sv].push_back(dv);
-          }
-        }
-      }
     }
 
     // Loop-depth weighting & rematerialization analysis when optRA is enabled.
@@ -1212,6 +1511,24 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
       for (size_t i = 0; i < n; ++i) {
         curDepth += diff[i];
         loopDepth[i] = curDepth > 0 ? unsigned(curDepth) : 0u;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto& ins = fn.body[i];
+        if (ins.opcode == "ADDI" && ins.args.size() == 3 &&
+            !ins.args[2].virt && ins.args[2].value == 0) {
+          auto d = ins.args[0], s = ins.args[1];
+          bool dOk = d.virt || (d.value >= 1 && d.value <= 28);
+          bool sOk = s.virt || (s.value >= 1 && s.value <= 28);
+          if (dOk && sOk) {
+            unsigned dv = vertex(d), sv = vertex(s);
+            if (dv != sv) {
+              unsigned w = 1u << std::min(loopDepth[i], 4u);
+              copyEdges.push_back({dv, sv, w});
+              if (dv < count) affinity[dv].push_back({sv, w});
+              if (sv < count) affinity[sv].push_back({dv, w});
+            }
+          }
+        }
       }
 
       // Check if X0 and X29 are read-only after their prologue initialization.
@@ -1481,9 +1798,12 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
       }
       std::vector<unsigned> phys;
       unsigned failedV = count;
-      if (dsaturColor(count, isActive, adj, affinity, optRA, phys, failedV)) {
+      if (dsaturColor(count, isActive, adj, affinity, optRA, phys, failedV,
+                      optRA ? &copyEdges : nullptr)) {
         if (spillOffset > stackFrameSize)
           stackFrameSize = (spillOffset + 31) & ~uint64_t(31);
+        if (spillBelowOut)
+          *spillBelowOut = (uint64_t(-negSpillOffset) + 31) & ~uint64_t(31);
         if (optRegallocSplit) {
           eliminateDeadSpillStores(fn, origSpillBase);
           promoteLoopInvariantSpills(fn, origSpillBase, phys, optRA);
@@ -1554,7 +1874,7 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
     }
 
     // Assign rematerialization recipes or stack slots for all registers in toSpill.
-    std::map<unsigned, uint64_t> slotMap;
+    std::map<unsigned, int64_t> slotMap;
     std::map<unsigned, std::vector<Instruction>> rematMap;
     std::set<size_t> dropDefIdxs;
     std::vector<unsigned> needSlot;
@@ -1580,7 +1900,7 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
         const size_t nNew = needSlot.size();
         const size_t nItems = nSlots + nNew;
         const size_t sw = (nItems + 63) / 64;
-        std::unordered_map<uint64_t, size_t> offToSlot;
+        std::unordered_map<int64_t, size_t> offToSlot;
         offToSlot.reserve(nSlots * 2);
         for (size_t k = 0; k < nSlots; ++k) offToSlot[directSlots[k]] = k;
         std::unordered_map<unsigned, size_t> vregToItem;
@@ -1598,9 +1918,9 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
           for (size_t i = b.start; i < b.end; ++i) {
             const auto& ins = fn.body[i];
             if (ins.args.size() >= 4 && !ins.args[1].virt && ins.args[1].value == 29 &&
-                !ins.args[2].virt && ins.args[2].value >= 0 && !ins.args[3].virt &&
-                ins.args[3].value == 3) {
-              auto it = offToSlot.find(uint64_t(ins.args[2].value));
+                !ins.args[2].virt && ins.args[2].value >= -2048 && ins.args[2].value <= 2047 &&
+                !ins.args[3].virt && ins.args[3].value == 3) {
+              auto it = offToSlot.find(ins.args[2].value);
               if (it != offToSlot.end()) {
                 size_t id = it->second;
                 tB[id >> 6] |= 1ULL << (id & 63);
@@ -1687,18 +2007,16 @@ std::vector<unsigned> spillAndAllocate(MachineFunction& fn, uint64_t& stackFrame
             uint64_t* slBlk = itemBlocks.data() + size_t(chosen) * bw;
             for (size_t w = 0; w < bw; ++w) slBlk[w] |= newBlk[w];
           } else {
-            uint64_t off = spillOffset;
-            spillOffset += 8;
+            int64_t off = allocNewSlot();
             slotMap[s] = off;
-            if (off <= 2047) directSlots.push_back(off);
+            if (off >= -2048 && off <= 2047) directSlots.push_back(off);
           }
         }
       } else {
         for (unsigned s : needSlot) {
-          uint64_t off = spillOffset;
-          spillOffset += 8;
+          int64_t off = allocNewSlot();
           slotMap[s] = off;
-          if (optRegallocSplit && off <= 2047) directSlots.push_back(off);
+          if (optRegallocSplit && off >= -2048 && off <= 2047) directSlots.push_back(off);
         }
       }
     }
@@ -1924,7 +2242,8 @@ static std::vector<unsigned> rebuildGroups(MachineFunction& fn, unsigned depth,
         if (uses[v].empty() || uses[v].back() != i) uses[v].push_back(i);
         if (!j && (ins.opcode=="MOVK" || ins.opcode=="SHLI" || ins.opcode=="SHRI" ||
                    ins.opcode=="SHL" || ins.opcode=="SHR" ||
-                   ins.opcode=="SBITSET0" || ins.opcode=="SBITSET1")) {
+                   ins.opcode=="SBITSET0" || ins.opcode=="SBITSET1" ||
+                   ins.opcode=="INSERT" || ins.opcode=="INSERTI")) {
           if (writeInsts[v].empty() || writeInsts[v].back() != i) writeInsts[v].push_back(i);
           if (defs[v].empty() || defs[v].back() != ins.group) defs[v].push_back(ins.group);
         }
@@ -2544,7 +2863,7 @@ void forwardRebuilt(MachineFunction& fn,const std::vector<unsigned>& regs) {
     call |= ins.helper>=0;
     if (call || ins.symbolic || op=="LABEL" || op=="VF" || op=="END" ||
         op=="PC_TABLE" || op=="SHL" || op=="SHR" ||
-        op=="SBITSET0" || op=="SBITSET1") {
+        op=="SBITSET0" || op=="SBITSET1" || op=="INSERT" || op=="INSERTI") {
       if (op=="VF") call=false;
       clear();
       step.read=~0u;
@@ -2564,7 +2883,7 @@ void forwardRebuilt(MachineFunction& fn,const std::vector<unsigned>& regs) {
     static const std::set<std::string> reads{
       "BAR","DSB","NOP","SET_FLAGI","WAIT_FLAGI","SET_FLAGI_V","WAIT_FLAGI_V","WAIT_FLAG_DEVI",
       "SET_INTRA_BLOCKI","WAIT_INTRA_BLOCKI","SET_INTRA_BLOCKI_V","WAIT_INTRA_BLOCKI_V",
-      "CMPI","ST_DEV","DCCI","DC_PRELOADI","SET_CROSS_CORE","MOVEMASK",
+      "CMPI","ST_DEV","DCCI","DC_PRELOADI","PRELOAD","SET_CROSS_CORE","MOVEMASK",
       "WAIT_FLAG_DEV","WAIT_FLAG_DEV_V",
       "SET_INTRA_BLOCK","WAIT_INTRA_BLOCK","SET_INTRA_BLOCK_V","WAIT_INTRA_BLOCK_V",
       "MOV_UB_TO_L1","ND_DMA_OUT_TO_UB_B8","ND_DMA_OUT_TO_UB_B16","ND_DMA_OUT_TO_UB_B32"
@@ -2717,7 +3036,8 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
   auto reg = [&](Operand x) { return x.virt ? regs.at(x.value) : unsigned(x.value); };
   auto isRMW = [](const std::string& op) {
     return op == "MOVK" || op == "SHLI" || op == "SHRI" ||
-           op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1";
+           op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1" ||
+           op == "INSERT" || op == "INSERTI";
   };
 
   // Preflight: verify all instructions have known register effects, valid
@@ -2817,72 +3137,146 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     return g;
   };
 
-  auto computeKnownU32 = [&](const CFG& g) -> std::vector<uint32_t> {
+  using MaskState = std::array<uint64_t, 32>;
+  auto computeKnownMask = [&](const CFG& g) -> std::vector<MaskState> {
     const size_t n = code.size();
-    auto transfer = [&](size_t i, uint32_t in) -> uint32_t {
+    MaskState topMask{}, botMask{};
+    topMask.fill(0ULL);
+    botMask.fill(~uint64_t{0});
+    auto transfer = [&](size_t i, const MaskState& in) -> MaskState {
       const auto& ins = code[i];
       const auto& op = ins.opcode;
       const auto& a = ins.args;
-      if (op == "PC_TABLE" || op == "END") return 0u;
+      if (op == "PC_TABLE" || op == "END") return botMask;
       if (op == "LABEL" || ins.symbolic) return in;
+      MaskState out = in;
       Effects e = effects(op);
-      uint32_t w = 0;
       for (unsigned j = 0; j < a.size(); ++j)
         if ((e.defs & (1u << j)) || (j == 0 && isRMW(op)))
-          w |= 1u << reg(a[j]);
-      uint32_t out = in & ~w;
+          out[reg(a[j])] = ~uint64_t{0};
       if (g.inCall[i] || op == "VF" || a.empty()) return out;
       unsigned dst = reg(a[0]);
-      if (op == "MOVI") {
-        out |= 1u << dst;
-      } else if (op == "MOVK" && a.size() == 3 &&
-                 (a[2].value == 0 || a[2].value == 1) && (in & (1u << dst))) {
-        out |= 1u << dst;
+      if (op == "MOVI" && a.size() == 2 && !a[1].virt) {
+        out[dst] = uint64_t(a[1].value) & 0xffffULL;
+      } else if (op == "MOVK" && a.size() == 3 && !a[1].virt && !a[2].virt &&
+                 a[2].value >= 0 && a[2].value <= 3) {
+        unsigned sh = 16u * unsigned(a[2].value);
+        out[dst] = (in[dst] & ~(0xffffULL << sh)) |
+                   ((uint64_t(a[1].value) & 0xffffULL) << sh);
       } else if (op == "ZEROEXT" && a.size() == 3 && a[2].value >= 0 && a[2].value <= 2) {
-        out |= 1u << dst;
-      } else if (op == "ADDI" && a.size() == 3 && a[2].value == 0 && (in & (1u << reg(a[1])))) {
-        out |= 1u << dst;
-      } else if (op == "AND" && a.size() == 3 &&
-                 ((in & (1u << reg(a[1]))) || (in & (1u << reg(a[2]))))) {
-        out |= 1u << dst;
-      } else if ((op == "OR" || op == "XOR" || op == "MIN" || op == "MAX") && a.size() == 3 &&
-                 (in & (1u << reg(a[1]))) && (in & (1u << reg(a[2])))) {
-        out |= 1u << dst;
-      } else if (op == "SHRI" && a.size() == 3 && a[2].value == 1 &&
-                 ((in & (1u << dst)) || a[1].value >= 32)) {
-        out |= 1u << dst;
-      } else if (op == "SHLI" && a.size() >= 2 && a[1].value == 0 && (in & (1u << dst))) {
-        out |= 1u << dst;
-      } else if (op == "SEL" && a.size() == 3 &&
-                 (in & (1u << reg(a[1]))) && (in & (1u << reg(a[2])))) {
-        out |= 1u << dst;
+        uint64_t full = (uint64_t{1} << (8u << a[2].value)) - 1;
+        out[dst] = in[reg(a[1])] & full;
+      } else if ((op == "LD_IO" || op == "LD") && a.size() >= 4 && !a[3].virt &&
+                 a[3].value >= 0 && a[3].value <= 2) {
+        // dav-c310 scalar b8/b16/b32 loads (LD_IO/LD) zero-extend to 64 bits.
+        out[dst] = (uint64_t{1} << (8u << a[3].value)) - 1;
+      } else if (op == "ADDI" && a.size() == 3 && !a[2].virt) {
+        uint64_t sm = in[reg(a[1])];
+        if (a[2].value == 0) {
+          out[dst] = sm;
+        } else if (a[2].value > 0) {
+          uint64_t imm = uint64_t(a[2].value);
+          if (sm <= (~uint64_t{0} - imm)) {
+            uint64_t maxVal = sm + imm;
+            out[dst] = maxVal == 0 ? 0ULL : (~uint64_t{0} >> __builtin_clzll(maxVal));
+          }
+        }
+      } else if (op == "AND" && a.size() == 3) {
+        out[dst] = in[reg(a[1])] & in[reg(a[2])];
+      } else if ((op == "OR" || op == "XOR" || op == "MAX" || op == "SEL") &&
+                 a.size() == 3) {
+        out[dst] = in[reg(a[1])] | in[reg(a[2])];
+      } else if (op == "MIN" && a.size() == 3) {
+        uint64_t m1 = in[reg(a[1])], m2 = in[reg(a[2])];
+        if ((m1 >> 63) == 0 && (m2 >> 63) == 0) {
+          uint64_t mn = std::min(m1, m2);
+          out[dst] = mn == 0 ? 0ULL : (~uint64_t{0} >> __builtin_clzll(mn));
+        } else {
+          out[dst] = m1 | m2;
+        }
+      } else if (op == "SHL" && a.size() >= 2 && a[1].virt) {
+        uint64_t sm = in[reg(a[1])];
+        if (sm < 64 && in[dst] <= (~uint64_t{0} >> unsigned(sm))) {
+          uint64_t mx = in[dst] << unsigned(sm);
+          out[dst] = mx == 0 ? 0ULL : (~uint64_t{0} >> __builtin_clzll(mx));
+        }
+      } else if (op == "SHRI" && a.size() == 3 && !a[1].virt && a[2].value == 1 &&
+                 a[1].value >= 0 && a[1].value < 64) {
+        out[dst] = in[dst] >> unsigned(a[1].value);
+      } else if (op == "SHLI" && a.size() >= 2 && !a[1].virt &&
+                 (a.size() == 2 || a[2].value == 3) &&
+                 a[1].value >= 0 && a[1].value < 64) {
+        out[dst] = in[dst] << unsigned(a[1].value);
+      } else if (op == "ADD" && a.size() == 3) {
+        uint64_t m1 = in[reg(a[1])], m2 = in[reg(a[2])];
+        if (m1 <= (~uint64_t{0} - m2)) {
+          uint64_t mx = m1 + m2;
+          out[dst] = mx == 0 ? 0ULL : (~uint64_t{0} >> __builtin_clzll(mx));
+        }
+      } else if (op == "MULI" && a.size() == 3 && !a[2].virt && a[2].value >= 0) {
+        uint64_t m1 = in[reg(a[1])], imm = uint64_t(a[2].value);
+        if (m1 == 0 || imm == 0) {
+          out[dst] = 0ULL;
+        } else if (m1 <= (~uint64_t{0} / imm)) {
+          uint64_t mx = m1 * imm;
+          out[dst] = ~uint64_t{0} >> __builtin_clzll(mx);
+        }
+      } else if (op == "MUL" && a.size() == 3) {
+        uint64_t m1 = in[reg(a[1])], m2 = in[reg(a[2])];
+        if (m1 == 0 || m2 == 0) {
+          out[dst] = 0ULL;
+        } else if (m1 <= (~uint64_t{0} / m2)) {
+          uint64_t mx = m1 * m2;
+          out[dst] = ~uint64_t{0} >> __builtin_clzll(mx);
+        }
+      } else if (op == "SHR" && a.size() == 3 && !a[2].virt && a[2].value == 1) {
+        uint64_t m = in[dst];
+        out[dst] = m == 0 ? 0ULL : (~uint64_t{0} >> __builtin_clzll(m));
+      } else if (op == "MOV_SPR2X" && a.size() == 2 && !a[1].virt) {
+        if (a[1].value == 96) out[dst] = 0xfULL; // SUBBLOCKID (0..1)
+        else if (a[1].value == 1 || a[1].value == 9) out[dst] = 0xffffULL; // BLOCKID / BLOCKDIM
+      } else if (op == "INSERT" && a.size() == 4 && !a[2].virt && !a[3].virt &&
+                 a[2].value >= 0 && a[3].value >= 0 && a[2].value + a[3].value + 1 <= 64) {
+        unsigned pos = unsigned(a[2].value), w = unsigned(a[3].value) + 1;
+        uint64_t lowM = (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+        uint64_t fm = lowM << pos;
+        uint64_t srcBits = (in[reg(a[1])] & lowM) << pos;
+        out[dst] = (in[dst] & ~fm) | srcBits;
+      } else if (op == "SBITSET0" && a.size() == 2 && !a[1].virt &&
+                 a[1].value >= 0 && a[1].value < 64) {
+        out[dst] = in[dst] & ~(uint64_t{1} << unsigned(a[1].value));
+      } else if (op == "SBITSET1" && a.size() == 2 && !a[1].virt &&
+                 a[1].value >= 0 && a[1].value < 64) {
+        out[dst] = in[dst] | (uint64_t{1} << unsigned(a[1].value));
       } else if (op == "CLZ" || op == "SBCNT1") {
-        out |= 1u << dst;
+        out[dst] = 0x7fULL;
       }
       return out;
     };
 
-    std::vector<uint32_t> knownIn(n, 0), knownOut(n, 0);
+    std::vector<MaskState> knownIn(n, topMask), knownOut(n, topMask);
     for (size_t i = 0; i < n; ++i) {
-      knownIn[i] = (i == 0 || !g.reachable[i]) ? 0u : ~0u;
-      knownOut[i] = g.reachable[i] ? ~0u : 0u;
+      if (i == 0 || !g.reachable[i]) {
+        knownIn[i] = botMask;
+        if (!g.reachable[i]) knownOut[i] = botMask;
+      }
     }
     bool changed = true;
     while (changed) {
       changed = false;
       for (size_t i = 0; i < n; ++i) {
         if (!g.reachable[i]) continue;
-        uint32_t in = (i == 0) ? 0u : ~0u;
+        MaskState in = (i == 0) ? botMask : topMask;
         if (i != 0) {
           bool anyPred = false;
           for (size_t p : g.preds[i]) {
             if (!g.reachable[p]) continue;
-            in &= knownOut[p];
+            for (unsigned r = 0; r < 32; ++r) in[r] |= knownOut[p][r];
             anyPred = true;
           }
-          if (!anyPred) in = 0u;
+          if (!anyPred) in = botMask;
         }
-        uint32_t out = transfer(i, in);
+        MaskState out = transfer(i, in);
         if (in != knownIn[i] || out != knownOut[i]) {
           knownIn[i] = in;
           knownOut[i] = out;
@@ -2893,20 +3287,21 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     return knownIn;
   };
 
-  // --- Sub-pass 1a: Global CFG forward known-u32 ZEROEXT.u32 pruning ---
+  // --- Sub-pass 1a: Global CFG forward known-bits ZEROEXT pruning ---
   {
     auto g = buildCFG();
-    auto knownIn = computeKnownU32(g);
+    auto knownIn = computeKnownMask(g);
     const size_t n = code.size();
     std::vector<Instruction> out;
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       auto& ins = code[i];
       if (g.reachable[i] && !g.inCall[i] && ins.opcode == "ZEROEXT" &&
-          ins.args.size() == 3 && ins.args[2].value == 2 &&
+          ins.args.size() == 3 && ins.args[2].value >= 0 && ins.args[2].value <= 2 &&
           ins.args[0].virt && ins.args[1].virt) {
         unsigned dst = reg(ins.args[0]), src = reg(ins.args[1]);
-        if (knownIn[i] & (1u << src)) {
+        uint64_t full = (uint64_t{1} << (8u << ins.args[2].value)) - 1;
+        if ((knownIn[i][src] & ~full) == 0) {
           if (dst == src) continue;
           ins.opcode = "ADDI";
           ins.args[2] = Operand(0);
@@ -2923,7 +3318,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       "ADD","SUB","MUL","AND","OR","XOR","ADDI","SUBI","MULI","NEG","SHLI","SEL"
     };
     auto g = buildCFG();
-    auto knownIn = computeKnownU32(g);
+    auto knownIn = computeKnownMask(g);
     const size_t n = code.size();
     std::vector<uint32_t> highIn(n, 0), highOut(n, 0);
     bool changed = true;
@@ -2953,12 +3348,15 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             bool narrowStore = !g.inCall[i] && (op == "ST_IO" || op == "ST") &&
                                a.size() >= 4 && a[3].value >= 0 && a[3].value <= 2;
             bool isAnd = !g.inCall[i] && op == "AND" && a.size() == 3;
+            bool isInsert = !g.inCall[i] && op == "INSERT" && a.size() == 4 &&
+                            !a[3].virt && a[3].value >= 0 && a[3].value <= 31;
             for (unsigned j = 0; j < a.size(); ++j) {
               auto b = 1u << j;
               if ((e.defs & b) || !(a[j].virt || (e.regs & b))) continue;
               if (narrowStore && j == 0) continue;
-              if (isAnd && j == 1 && (knownIn[i] & (1u << reg(a[2])))) continue;
-              if (isAnd && j == 2 && (knownIn[i] & (1u << reg(a[1])))) continue;
+              if (isInsert && j == 1) continue;
+              if (isAnd && j == 1 && knownIn[i][reg(a[2])] <= 0xffffffffULL) continue;
+              if (isAnd && j == 2 && knownIn[i][reg(a[1])] <= 0xffffffffULL) continue;
               in |= 1u << reg(a[j]);
             }
           }
@@ -2992,7 +3390,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
   // --- Sub-pass 1c: Global CFG forward constant, frame-load & X29 spill availability ---
   {
     struct Avail {
-      uint8_t kind = 0; // 0=Top, 1=Const, 2=FrameLd, 3=SpillSlot, 4=Bottom
+      uint8_t kind = 0; // 0=Top, 1=Const, 2=FrameLd, 3=SpillSlot, 4=Bottom, 5=ImmutableSpr, 6=SpAddr
       uint64_t v1 = 0;
       int64_t v2 = 0;
       bool operator==(const Avail& o) const { return kind == o.kind && v1 == o.v1 && v2 == o.v2; }
@@ -3012,6 +3410,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     };
 
     auto g = buildCFG();
+    auto knownIn1c = computeKnownMask(g);
     const size_t n = code.size();
     std::vector<State> availIn(n, makeState(kTop)), availOut(n, makeState(kTop));
     for (size_t i = 0; i < n; ++i) {
@@ -3041,11 +3440,11 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         }
         if (a[0].virt) {
           unsigned sr = reg(a[0]);
-          if (out[sr].kind == 4) out[sr] = Avail{3, uint64_t(sOff), a[3].value};
+          if (out[sr].kind == 4 || out[sr].kind == 5) out[sr] = Avail{3, uint64_t(sOff), a[3].value};
         }
       } else if (op == "ST" || op == "ST_IO" || op == "ST_DEV" || op == "STI_IO_B32") {
         for (unsigned r = 1; r <= 28; ++r)
-          if (out[r].kind == 3 && !(out[r].v1 >= spillBase && out[r].v1 <= 2047)) out[r] = kBot;
+          if (out[r].kind == 3 && !isDirectSpillOff(int64_t(out[r].v1), spillBase)) out[r] = kBot;
       }
 
       Effects e = effects(op);
@@ -3056,7 +3455,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           out[wr] = kBot;
           if (wr == 29) {
             for (unsigned r = 1; r <= 28; ++r)
-              if (out[r].kind == 3) out[r] = kBot;
+              if (out[r].kind == 3 || out[r].kind == 6) out[r] = kBot;
           }
         }
       if (g.inCall[i] || op == "VF" || a.empty() || !a[0].virt) return out;
@@ -3070,12 +3469,16 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         uint64_t nv = (prev[dst].v1 & ~(0xffffULL << sh)) |
                       ((uint64_t(a[1].value) & 0xffffULL) << sh);
         out[dst] = Avail{1, nv, 0};
+      } else if (op == "ADDI" && a.size() == 3 && !a[1].virt && a[1].value == 29 && !a[2].virt) {
+        out[dst] = Avail{6, uint64_t(a[2].value), 0};
       } else if (op == "ADDI" && a.size() == 3 && a[1].virt && !a[2].virt) {
         unsigned src = reg(a[1]);
         if (a[2].value == 0) {
           out[dst] = prev[src];
         } else if (prev[src].kind == 1) {
           out[dst] = Avail{1, prev[src].v1 + uint64_t(a[2].value), 0};
+        } else if (prev[src].kind == 6) {
+          out[dst] = Avail{6, prev[src].v1 + uint64_t(a[2].value), 0};
         }
       } else if (op == "SUBI" && a.size() == 3 && a[1].virt && !a[2].virt) {
         unsigned src = reg(a[1]);
@@ -3101,6 +3504,9 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         } else if (!ins.frameArgument && a[1].value == 29) {
           out[dst] = Avail{3, uint64_t(a[2].value), a[3].value};
         }
+      } else if (op == "MOV_SPR2X" && a.size() == 2 && !a[1].virt &&
+                 isImmutableSpr(a[1].value)) {
+        out[dst] = Avail{5, uint64_t(a[1].value), 0};
       }
       return out;
     };
@@ -3260,11 +3666,64 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           continue;
         }
       }
-      // 3. Algebraic constant folding with known constants
+      // 2b. Redundant immutable SPR read (BLOCKID/PARA_BASE/COREID/SYS_VA_BASE/SUBBLOCKID)
+      if (op == "MOV_SPR2X" && a.size() == 2 && a[0].virt && !a[1].virt &&
+          isImmutableSpr(a[1].value)) {
+        Avail target{5, uint64_t(a[1].value), 0};
+        unsigned dst = reg(a[0]);
+        if (availIn[i][dst] == target) continue;
+        unsigned k = findReg(availIn[i], target, dst);
+        if (k != 0) {
+          ins.opcode = "ADDI";
+          ins.args = {a[0], Operand::reg(physToVirt[k]), Operand(0)};
+          out.push_back(std::move(ins));
+          continue;
+        }
+      }
+      // 2b2. Redundant X29 + imm stack-address materialization
+      if (op == "ADDI" && a.size() == 3 && a[0].virt && !a[1].virt &&
+          a[1].value == 29 && !a[2].virt) {
+        Avail target{6, uint64_t(a[2].value), 0};
+        unsigned dst = reg(a[0]);
+        if (availIn[i][dst] == target) continue;
+        unsigned k = findReg(availIn[i], target, dst);
+        if (k != 0) {
+          ins.args = {a[0], Operand::reg(physToVirt[k]), Operand(0)};
+          out.push_back(std::move(ins));
+          continue;
+        }
+      }
+      // 2c. Redundant X29 spill-slot ST_IO elimination (slot already holds exact reg value)
+      if (op == "ST_IO" && a.size() == 4 && a[0].virt && !a[1].virt && a[1].value == 29) {
+        Avail target{3, uint64_t(a[2].value), a[3].value};
+        if (availIn[i][reg(a[0])] == target) continue;
+      }
+      // 3. Algebraic constant folding & immediate strength reduction with known constants
       if (pure(ins)) {
         const auto& st = availIn[i];
         auto isZero = [&](unsigned r) { return st[r].kind == 1 && st[r].v1 == 0; };
-        if ((op == "ADD" || op == "OR" || op == "XOR") && a.size() == 3) {
+        if (op == "ADD" && a.size() == 3) {
+          unsigned r1 = reg(a[1]), r2 = reg(a[2]);
+          if (st[r1].kind == 1 && st[r2].kind == 1 &&
+              (st[r1].v1 + st[r2].v1) <= 65535ULL) {
+            uint64_t nv = st[r1].v1 + st[r2].v1;
+            if (st[reg(a[0])] == Avail{1, nv, 0}) continue;
+            ins.opcode = "MOVI";
+            ins.args = {a[0], Operand(int64_t(nv))};
+          } else if (isZero(r1)) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[2], Operand(0)};
+          } else if (isZero(r2)) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[1], Operand(0)};
+          } else if (st[r2].kind == 1 && st[r2].v1 <= 4095ULL) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[1], Operand(int64_t(st[r2].v1))};
+          } else if (st[r1].kind == 1 && st[r1].v1 <= 4095ULL) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[2], Operand(int64_t(st[r1].v1))};
+          }
+        } else if ((op == "OR" || op == "XOR") && a.size() == 3) {
           if (isZero(reg(a[1]))) {
             ins.opcode = "ADDI";
             ins.args = {a[0], a[2], Operand(0)};
@@ -3272,13 +3731,82 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             ins.opcode = "ADDI";
             ins.args = {a[0], a[1], Operand(0)};
           }
-        } else if (op == "SUB" && a.size() == 3 && isZero(reg(a[2]))) {
-          ins.opcode = "ADDI";
-          ins.args = {a[0], a[1], Operand(0)};
-        } else if (op == "AND" && a.size() == 3 && (isZero(reg(a[1])) || isZero(reg(a[2])))) {
-          if (isZero(reg(a[0]))) continue;
-          ins.opcode = "MOVI";
-          ins.args = {a[0], Operand(0)};
+        } else if (op == "SUB" && a.size() == 3) {
+          unsigned r2 = reg(a[2]);
+          if (isZero(r2)) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[1], Operand(0)};
+          } else if (st[r2].kind == 1 && st[r2].v1 <= 4095ULL) {
+            ins.opcode = "SUBI";
+            ins.args = {a[0], a[1], Operand(int64_t(st[r2].v1))};
+          }
+        } else if (op == "MUL" && a.size() == 3) {
+          unsigned r1 = reg(a[1]), r2 = reg(a[2]);
+          auto tryMulConst = [&](unsigned cReg, Operand otherOp) -> bool {
+            if (st[cReg].kind != 1) return false;
+            int64_t sv = int64_t(st[cReg].v1);
+            if (sv == 0) {
+              ins.opcode = "MOVI";
+              ins.args = {a[0], Operand(0)};
+              return true;
+            }
+            if (sv == 1) {
+              ins.opcode = "ADDI";
+              ins.args = {a[0], otherOp, Operand(0)};
+              return true;
+            }
+            if (sv >= -2048 && sv <= 2047) {
+              ins.opcode = "MULI";
+              ins.args = {a[0], otherOp, Operand(sv)};
+              return true;
+            }
+            return false;
+          };
+          if (isZero(r1) || isZero(r2)) {
+            if (isZero(reg(a[0]))) continue;
+            ins.opcode = "MOVI";
+            ins.args = {a[0], Operand(0)};
+          } else if (!tryMulConst(r2, a[1])) {
+            tryMulConst(r1, a[2]);
+          }
+        } else if (op == "AND" && a.size() == 3) {
+          if (isZero(reg(a[1])) || isZero(reg(a[2]))) {
+            if (isZero(reg(a[0]))) continue;
+            ins.opcode = "MOVI";
+            ins.args = {a[0], Operand(0)};
+          } else {
+            auto tryMask = [&](unsigned mReg, Operand vOp) -> int {
+              if (st[mReg].kind != 1) return 0;
+              uint64_t m = st[mReg].v1;
+              unsigned rv = reg(vOp);
+              uint64_t km = knownIn1c[i][rv];
+              if ((km & ~m) == 0) {
+                if (reg(a[0]) == rv) return -1; // delete no-op AND
+                ins.opcode = "ADDI";
+                ins.args = {a[0], vOp, Operand(0)};
+                return 1;
+              }
+              if (m <= 0xffULL && (km & 0xffULL & ~m) == 0) {
+                ins.opcode = "ZEROEXT";
+                ins.args = {a[0], vOp, Operand(0)};
+                return 1;
+              }
+              if (m <= 0xffffULL && (km & 0xffffULL & ~m) == 0) {
+                ins.opcode = "ZEROEXT";
+                ins.args = {a[0], vOp, Operand(1)};
+                return 1;
+              }
+              if (m <= 0xffffffffULL && (km & 0xffffffffULL & ~m) == 0) {
+                ins.opcode = "ZEROEXT";
+                ins.args = {a[0], vOp, Operand(2)};
+                return 1;
+              }
+              return 0;
+            };
+            int res = tryMask(reg(a[2]), a[1]);
+            if (res == 0) res = tryMask(reg(a[1]), a[2]);
+            if (res < 0) continue;
+          }
         } else if (op == "ADDI" && a.size() == 3 && a[2].value != 0 &&
                    st[reg(a[1])].kind == 1) {
           uint64_t nv = st[reg(a[1])].v1 + uint64_t(a[2].value);
@@ -3286,6 +3814,26 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             if (st[reg(a[0])] == Avail{1, nv, 0}) continue;
             ins.opcode = "MOVI";
             ins.args = {a[0], Operand(int64_t(nv))};
+          }
+        }
+      } else if (op == "CMP" && a.size() == 4 && a[0].virt && a[1].virt &&
+                 !a[2].virt && !a[3].virt) {
+        const auto& st = availIn[i];
+        int64_t cond = a[2].value, type = a[3].value;
+        if ((type == 0 || (type == 1 && (cond == 0 || cond == 1))) &&
+            cond >= 0 && cond <= 5) {
+          static constexpr int64_t swapCond[6] = {0, 1, 3, 2, 5, 4};
+          unsigned r0 = reg(a[0]), r1 = reg(a[1]);
+          auto fits = [&](uint64_t v) -> bool {
+            if (type == 0) return int64_t(v) >= -2048 && int64_t(v) <= 2047;
+            return v <= 2047ULL;
+          };
+          if (st[r1].kind == 1 && fits(st[r1].v1)) {
+            ins.opcode = "CMPI";
+            ins.args = {a[0], Operand(int64_t(st[r1].v1)), Operand(cond)};
+          } else if (st[r0].kind == 1 && fits(st[r0].v1)) {
+            ins.opcode = "CMPI";
+            ins.args = {a[1], Operand(int64_t(st[r0].v1)), Operand(swapCond[cond])};
           }
         }
       } else if ((op == "SHLI" || op == "SHRI") && a.size() >= 2 && a[0].virt && !a[1].virt) {
@@ -3341,7 +3889,8 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       const bool modify = op == "SHLI" || op == "SHRI" || op == "MOVK";
       call |= ins.helper >= 0;
       if (ins.symbolic || op == "LABEL" || op == "END" || op == "PC_TABLE" ||
-          op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1") {
+          op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1" ||
+          op == "INSERT" || op == "INSERTI") {
         clear();
         step.read = ~0u;
         continue;
@@ -3450,6 +3999,10 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           unsigned dst = reg(a[j]);
           value[dst] = ++id;
           setUnknown(dst);
+          if ((op == "LD_IO" || op == "LD") && j == 0 && a.size() >= 4 && !a[3].virt &&
+              a[3].value >= 0 && a[3].value <= 2) {
+            mask[dst] = (uint64_t{1} << (8u << a[3].value)) - 1;
+          }
           owner[dst] = a[j].virt ? int(a[j].value) : -1;
           age[dst] = i;
         }
@@ -3579,10 +4132,10 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         };
 
         struct HoistKey {
-          uint8_t kind = 0; // 1=Const, 2=Addi, 3=AddiShli
-          uint64_t v1 = 0;  // Const value (kind 1) or base reg 1..29 (kind 2/3)
-          int64_t v2 = 0;   // ADDI imm (kind 2/3)
-          int64_t v3 = 0;   // SHLI amount (kind 3)
+          uint8_t kind = 0; // 1=Const, 2=Addi, 3=AddiShli, 4=LdIo
+          uint64_t v1 = 0;  // Const value (1), base reg 1..29 (2/3), or base 0/29 (4)
+          int64_t v2 = 0;   // ADDI imm (2/3) or LD_IO offset (4)
+          int64_t v3 = 0;   // SHLI amount (3) or LD_IO width (4)
           bool operator<(const HoistKey& o) const {
             return std::tie(kind, v1, v2, v3) < std::tie(o.kind, o.v1, o.v2, o.v3);
           }
@@ -3613,6 +4166,31 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           }
           if (freeRegs.empty()) continue;
 
+          // Summarize memory stores inside the loop so we know which X29 stack/spill
+          // slots are provably read-only throughout the loop.
+          bool loopHasNonX29Store = false;
+          std::vector<std::pair<int64_t, int64_t>> x29Stores;
+          for (size_t i = L.hIdx; i < L.endIdx; ++i) {
+            const auto& ins = code[i];
+            const auto& op = ins.opcode;
+            const auto& a = ins.args;
+            if (op == "ST_IO" && a.size() >= 4 && !a[1].virt && a[1].value == 29 &&
+                !a[2].virt && !a[3].virt && a[3].value >= 0 && a[3].value <= 3) {
+              x29Stores.push_back({a[2].value, a[2].value + (1LL << a[3].value)});
+            } else if (op == "ST" || op == "ST_IO" || op == "ST_DEV" || op == "STI_IO_B32") {
+              loopHasNonX29Store = true;
+            }
+          }
+          auto x29SlotReadOnly = [&](int64_t off, int64_t width) -> bool {
+            if (width < 0 || width > 3) return false;
+            int64_t endOff = off + (1LL << width);
+            for (const auto& [sOff, sEnd] : x29Stores) {
+              if (off < sEnd && sOff < endOff) return false;
+            }
+            bool isSpillSlot = isDirectSpillOff(off, spillBase);
+            return isSpillSlot || !loopHasNonX29Store;
+          };
+
           std::map<HoistKey, std::vector<HoistOcc>> candsMap;
           std::map<HoistKey, std::vector<Operand>> shliExtraArgs;
           for (size_t i = L.hIdx; i < L.endIdx; ++i) {
@@ -3620,7 +4198,15 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             const auto& ins = code[i];
             const auto& op = ins.opcode;
             const auto& a = ins.args;
-            if (op == "MOVI" && a.size() == 2 && a[0].virt && !a[1].virt) {
+            if (op == "LD_IO" && a.size() == 4 && a[0].virt && !a[1].virt &&
+                !a[2].virt && !a[3].virt) {
+              if (ins.frameArgument && a[1].value == 0 && !(loopWritten & (1u << 0))) {
+                candsMap[HoistKey{4, 0, a[2].value, a[3].value}].push_back({i, i + 1, 1, true});
+              } else if (!ins.frameArgument && a[1].value == 29 && !(loopWritten & (1u << 29)) &&
+                         x29SlotReadOnly(a[2].value, a[3].value)) {
+                candsMap[HoistKey{4, 29, a[2].value, a[3].value}].push_back({i, i + 1, 1, true});
+              }
+            } else if (op == "MOVI" && a.size() == 2 && a[0].virt && !a[1].virt) {
               unsigned dst = reg(a[0]);
               uint64_t val = uint64_t(a[1].value) & 0xffffULL;
               size_t end = i + 1;
@@ -3678,7 +4264,10 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             int score = 0;
             bool anyProfitable = false;
             for (const auto& o : occs) {
-              if (o.chainLen >= 2) {
+              if (key.kind == 4) {
+                score += 5;
+                anyProfitable = true;
+              } else if (o.chainLen >= 2) {
                 score += int(o.chainLen) * 3;
                 anyProfitable = true;
               } else if (o.forwardable) {
@@ -3695,15 +4284,17 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             return a.key < b.key;
           });
 
-          size_t take = std::min(ranked.size(), freeRegs.size());
+          size_t freeIdx = 0;
+          unsigned ldIoHoisted = 0;
           int64_t preLabel = nextLabel++;
           auto& pEntry = preheaderInserts[L.hIdx];
           pEntry.first = preLabel;
           redirectHdr[L.hdrLabel] = {L.hIdx, L.endIdx, preLabel};
-          for (size_t k = 0; k < take; ++k) {
-            unsigned r = freeRegs[k];
-            Operand freeOp = Operand::reg(physToVirt[r]);
+          for (size_t k = 0; k < ranked.size() && freeIdx < freeRegs.size(); ++k) {
             const auto& key = ranked[k].key;
+            if (key.kind == 4 && ldIoHoisted >= 4) continue;
+            unsigned r = freeRegs[freeIdx++];
+            Operand freeOp = Operand::reg(physToVirt[r]);
             if (key.kind == 1) {
               uint64_t val = key.v1;
               pEntry.second.push_back({"MOVI", {freeOp, int64_t(val & 0xffffULL)}, ++fn.group});
@@ -3720,6 +4311,11 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
               auto sArgs = shliExtraArgs[key];
               sArgs[0] = freeOp;
               pEntry.second.push_back({"SHLI", std::move(sArgs), ++fn.group});
+            } else if (key.kind == 4) {
+              Instruction ld{"LD_IO", {freeOp, Operand(int64_t(key.v1)), key.v2, key.v3}, ++fn.group};
+              ld.frameArgument = (key.v1 == 0);
+              pEntry.second.push_back(std::move(ld));
+              ++ldIoHoisted;
             }
             for (const auto& occ : candsMap[key]) {
               if (occ.chainLen == 1 && !occ.forwardable) continue;
@@ -3763,8 +4359,492 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     }
   }
 
+  // --- Sub-pass 2c: Loop-invariant MOV_X2SPR hoisting & global redundant MOV_X2SPR elimination ---
+  {
+    auto configSprSlot = [](int64_t spr) -> int {
+      switch (spr) {
+        case 13:  return 0;  // PADDING
+        case 15:  return 1;  // L0_SET_VALUE
+        case 65:  return 2;  // QUANT_PRE
+        case 70:  return 3;  // MOV_PAD_VAL
+        case 90:  return 4;  // ST_ATOMIC_CFG
+        case 97:  return 5;  // LOOP3_PARA / ND_PARA
+        case 105: return 6;  // LOOP_SIZE_OUTTOUB
+        case 112: return 7;  // LOOP_SIZE_UBTOOUT
+        case 118: return 8;  // NDDMA PAD_CNT
+        case 119: return 9;  // NDDMA PAD_VAL
+        case 120: return 10; // NDDMA LOOP0
+        case 121: return 11; // NDDMA LOOP1
+        case 122: return 12; // NDDMA LOOP2
+        case 123: return 13; // NDDMA LOOP3
+        case 124: return 14; // NDDMA LOOP4
+        case 127: return 15; // MTE2_NZ_PARA
+        default:  return -1;
+      }
+    };
+    constexpr size_t kNumConfigSprs = 16;
+
+    // Step 1: Hoist loop-invariant MOV_X2SPR into loop preheaders when the SPR
+    // is written unconditionally in the header block (so 0-trip clobber is impossible)
+    // and every write to that SPR in the loop uses the exact same invariant register.
+    if (code.size() >= 6) {
+      auto g = buildCFG();
+      const size_t n = code.size();
+      int64_t maxLabelId = 0;
+      std::vector<uint32_t> writeMask(n, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        if (op == "LABEL" && !a.empty() && a[0].value > maxLabelId) maxLabelId = a[0].value;
+        if (ins.symbolic || op == "LABEL" || op == "END" || op == "PC_TABLE") continue;
+        auto e = effects(op);
+        for (unsigned j = 0; j < a.size(); ++j) {
+          if ((e.defs & (1u << j)) || (j == 0 && isRMW(op))) {
+            writeMask[i] |= 1u << reg(a[j]);
+          }
+        }
+      }
+
+      std::map<size_t, size_t> loopSpan;
+      for (size_t i = 0; i < n; ++i) {
+        if (g.branch[i] < i) {
+          auto it = loopSpan.find(g.branch[i]);
+          if (it == loopSpan.end() || i + 1 > it->second) loopSpan[g.branch[i]] = i + 1;
+        }
+      }
+      struct SprLoop { size_t hIdx, endIdx; int64_t hdrLabel; };
+      std::vector<SprLoop> loops;
+      for (const auto& [hIdx, endIdx] : loopSpan) {
+        if (hIdx < 2 || code[hIdx].opcode != "LABEL" || g.inCall[hIdx] || !g.reachable[hIdx]) continue;
+        bool valid = true;
+        for (size_t i = hIdx; i < endIdx; ++i) {
+          if (code[i].opcode == "PC_TABLE" || code[i].opcode == "VF" || g.inCall[i]) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) continue;
+        for (size_t i = 0; i < n; ++i) {
+          if (i >= hIdx && i < endIdx) continue;
+          size_t br = g.branch[i];
+          if (br > hIdx && br < endIdx) { valid = false; break; }
+        }
+        if (!valid) continue;
+        loops.push_back({hIdx, endIdx, code[hIdx].args[0].value});
+      }
+
+      std::map<size_t, std::pair<int64_t, std::vector<Instruction>>> preInserts;
+      std::map<int64_t, std::tuple<size_t, size_t, int64_t>> redirectHdr;
+      std::vector<bool> eraseIdx(n, false);
+      int64_t nextLabel = maxLabelId + 1;
+
+      for (const auto& L : loops) {
+        uint32_t loopWritten = 0;
+        for (size_t i = L.hIdx; i < L.endIdx; ++i) loopWritten |= writeMask[i];
+
+        // Find end of loop header block (before first branch/end/label after hIdx).
+        size_t hdrEnd = L.endIdx;
+        for (size_t i = L.hIdx + 1; i < L.endIdx; ++i) {
+          if (code[i].symbolic || code[i].opcode == "END" || code[i].opcode == "LABEL") {
+            hdrEnd = i;
+            break;
+          }
+        }
+
+        // For each whitelisted SPR: track consistent source reg & whether seen in header.
+        std::array<int, kNumConfigSprs> sprReg{};
+        sprReg.fill(-1); // -1=unseen, 1..28=unique phys reg, -2=conflict
+        std::array<bool, kNumConfigSprs> inHeader{};
+        std::array<int64_t, kNumConfigSprs> sprId{};
+        std::array<std::vector<size_t>, kNumConfigSprs> sites;
+
+        for (size_t i = L.hIdx; i < L.endIdx; ++i) {
+          if (eraseIdx[i]) continue;
+          const auto& ins = code[i];
+          if (ins.opcode != "MOV_X2SPR" || ins.args.size() != 2 || ins.args[0].virt) continue;
+          int slot = configSprSlot(ins.args[0].value);
+          if (slot < 0) continue;
+          sprId[slot] = ins.args[0].value;
+          if (!ins.args[1].virt) {
+            sprReg[slot] = -2;
+            continue;
+          }
+          unsigned r = reg(ins.args[1]);
+          if (r < 1 || r > 28 || (loopWritten & (1u << r)) || physToVirt[r] < 0) {
+            sprReg[slot] = -2;
+            continue;
+          }
+          if (sprReg[slot] == -1) sprReg[slot] = int(r);
+          else if (sprReg[slot] != int(r)) sprReg[slot] = -2;
+          if (i < hdrEnd) inHeader[slot] = true;
+          sites[slot].push_back(i);
+        }
+
+        std::vector<Instruction> toHoist;
+        for (size_t s = 0; s < kNumConfigSprs; ++s) {
+          if (sprReg[s] >= 1 && inHeader[s] && !sites[s].empty()) {
+            toHoist.push_back({"MOV_X2SPR", {Operand(sprId[s]), Operand::reg(physToVirt[sprReg[s]])}, ++fn.group});
+            for (size_t idx : sites[s]) eraseIdx[idx] = true;
+          }
+        }
+        if (!toHoist.empty()) {
+          int64_t preLabel = nextLabel++;
+          auto& pEntry = preInserts[L.hIdx];
+          pEntry.first = preLabel;
+          for (auto& hins : toHoist) pEntry.second.push_back(std::move(hins));
+          redirectHdr[L.hdrLabel] = {L.hIdx, L.endIdx, preLabel};
+        }
+      }
+
+      if (!preInserts.empty()) {
+        std::vector<Instruction> newBody;
+        newBody.reserve(n + preInserts.size() * 4);
+        for (size_t i = 0; i < n; ++i) {
+          auto pit = preInserts.find(i);
+          if (pit != preInserts.end()) {
+            newBody.push_back({"LABEL", {pit->second.first}, ++fn.group});
+            for (auto& hins : pit->second.second) newBody.push_back(std::move(hins));
+          }
+          if (eraseIdx[i]) continue;
+          Instruction ins = std::move(code[i]);
+          if (ins.symbolic && !ins.args.empty()) {
+            auto rhit = redirectHdr.find(ins.args[0].value);
+            if (rhit != redirectHdr.end()) {
+              size_t hIdx = std::get<0>(rhit->second);
+              size_t endIdx = std::get<1>(rhit->second);
+              if (i < hIdx || i >= endIdx) ins.args[0].value = std::get<2>(rhit->second);
+            }
+          }
+          newBody.push_back(std::move(ins));
+        }
+        code.swap(newBody);
+      }
+    }
+
+    // Step 2: Global CFG forward redundant MOV_X2SPR elimination (tracks both
+    // physical register identity and constant values from MOVI/MOVK chains).
+    {
+      auto g = buildCFG();
+      const size_t n = code.size();
+      struct SprVal {
+        uint8_t kind = 0; // 0=Top, 1=Reg, 2=Const, 3=Bottom
+        uint64_t val = 0; // phys reg (kind 1) or 64-bit const (kind 2)
+        bool operator==(const SprVal& o) const { return kind == o.kind && val == o.val; }
+        bool operator!=(const SprVal& o) const { return !(*this == o); }
+      };
+      constexpr SprVal kTop{0, 0}, kBot{3, 0};
+      struct FullSprState {
+        std::array<SprVal, kNumConfigSprs> spr{};
+        std::array<SprVal, 32> regConst{}; // 0=Top, 2=Const, 3=Bottom
+        bool operator==(const FullSprState& o) const { return spr == o.spr && regConst == o.regConst; }
+        bool operator!=(const FullSprState& o) const { return !(*this == o); }
+      };
+      auto makeFull = [&](SprVal v) {
+        FullSprState st;
+        st.spr.fill(v);
+        st.regConst.fill(v);
+        return st;
+      };
+      auto meetSV = [&](SprVal a, SprVal b) -> SprVal {
+        if (a.kind == 0) return b;
+        if (b.kind == 0) return a;
+        return (a == b) ? a : kBot;
+      };
+      FullSprState topS = makeFull(kTop), botS = makeFull(kBot);
+      std::vector<FullSprState> sprIn(n, topS), sprOut(n, topS);
+      for (size_t i = 0; i < n; ++i) {
+        if (i == 0 || !g.reachable[i]) {
+          sprIn[i] = botS;
+          if (!g.reachable[i]) sprOut[i] = botS;
+        }
+      }
+      auto transferS = [&](size_t i, const FullSprState& in) -> FullSprState {
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        if (op == "PC_TABLE" || op == "END" || op == "VF" || g.inCall[i]) return botS;
+        if (op == "LABEL" || ins.symbolic) return in;
+        FullSprState out = in;
+        Effects e = effects(op);
+        for (unsigned j = 0; j < a.size(); ++j) {
+          if ((e.defs & (1u << j)) || (j == 0 && isRMW(op))) {
+            unsigned wr = reg(a[j]);
+            out.regConst[wr] = kBot;
+            for (size_t s = 0; s < kNumConfigSprs; ++s)
+              if (out.spr[s].kind == 1 && out.spr[s].val == wr) out.spr[s] = kBot;
+          }
+        }
+        if (!a.empty() && a[0].virt) {
+          unsigned dst = reg(a[0]);
+          if (op == "MOVI" && a.size() == 2 && !a[1].virt) {
+            out.regConst[dst] = SprVal{2, uint64_t(a[1].value) & 0xffffULL};
+          } else if (op == "MOVK" && a.size() == 3 && !a[1].virt && !a[2].virt &&
+                     in.regConst[dst].kind == 2 && a[2].value >= 0 && a[2].value <= 3) {
+            unsigned sh = 16u * unsigned(a[2].value);
+            uint64_t nv = (in.regConst[dst].val & ~(0xffffULL << sh)) |
+                          ((uint64_t(a[1].value) & 0xffffULL) << sh);
+            out.regConst[dst] = SprVal{2, nv};
+          } else if (op == "ADDI" && a.size() == 3 && a[1].virt && !a[2].virt && a[2].value == 0) {
+            out.regConst[dst] = in.regConst[reg(a[1])];
+          }
+        }
+        if (op == "MOV_X2SPR" && a.size() == 2 && !a[0].virt) {
+          int slot = configSprSlot(a[0].value);
+          if (slot >= 0) {
+            if (a[1].virt) {
+              unsigned r = reg(a[1]);
+              if (r >= 1 && r <= 28) {
+                if (in.regConst[r].kind == 2) out.spr[slot] = in.regConst[r];
+                else out.spr[slot] = SprVal{1, r};
+              } else {
+                out.spr[slot] = kBot;
+              }
+            } else {
+              out.spr[slot] = kBot;
+            }
+          }
+        }
+        return out;
+      };
+      bool dfChanged = true;
+      while (dfChanged) {
+        dfChanged = false;
+        for (size_t i = 0; i < n; ++i) {
+          if (!g.reachable[i]) continue;
+          FullSprState in = (i == 0) ? botS : topS;
+          if (i != 0) {
+            bool anyPred = false;
+            for (size_t p : g.preds[i]) {
+              if (!g.reachable[p]) continue;
+              for (size_t s = 0; s < kNumConfigSprs; ++s)
+                in.spr[s] = meetSV(in.spr[s], sprOut[p].spr[s]);
+              for (unsigned r = 1; r <= 28; ++r)
+                in.regConst[r] = meetSV(in.regConst[r], sprOut[p].regConst[r]);
+              anyPred = true;
+            }
+            if (!anyPred) in = botS;
+          }
+          FullSprState out = transferS(i, in);
+          if (in != sprIn[i] || out != sprOut[i]) {
+            sprIn[i] = in;
+            sprOut[i] = out;
+            dfChanged = true;
+          }
+        }
+      }
+      std::vector<Instruction> out;
+      out.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        auto& ins = code[i];
+        if (g.reachable[i] && !g.inCall[i] && ins.opcode == "MOV_X2SPR" &&
+            ins.args.size() == 2 && !ins.args[0].virt && ins.args[1].virt) {
+          int slot = configSprSlot(ins.args[0].value);
+          unsigned r = reg(ins.args[1]);
+          if (slot >= 0 && r >= 1 && r <= 28) {
+            const auto& curSpr = sprIn[i].spr[slot];
+            const auto& curReg = sprIn[i].regConst[r];
+            bool sameReg = (curSpr.kind == 1 && curSpr.val == r);
+            bool sameConst = (curSpr.kind == 2 && curReg.kind == 2 && curSpr.val == curReg.val);
+            if (sameReg || sameConst) continue;
+          }
+        }
+        out.push_back(std::move(ins));
+      }
+      code.swap(out);
+    }
+  }
+
+  // --- Sub-pass 2d: Indexed LD/ST formation (ADD tmp, base, idx; LD_IO/ST_IO [tmp], #0 -> LD/ST [base], idx)
+  //     and post-RA INSERT folding (SHRI#32+SHLI#32+OR -> INSERT, SHLI+OR -> INSERT) ---
+  {
+    auto g = buildCFG();
+    auto knownIn2d = computeKnownMask(g);
+    const size_t n = code.size();
+    struct AddInfo {
+      bool valid = false;
+      Operand baseOp{0}, idxOp{0};
+      unsigned baseReg = 0, idxReg = 0;
+    };
+    struct ShliInfo {
+      bool valid = false;
+      Operand srcOp{0};
+      unsigned srcReg = 0;
+      unsigned pos = 0;
+      size_t defIdx = 0;
+    };
+    std::array<AddInfo, 32> addMap{};
+    std::array<ShliInfo, 32> shliMap{};
+    std::vector<bool> erase2d(n, false);
+    bool anyErase2d = false;
+    auto clearAll = [&]() {
+      for (auto& e : addMap) e.valid = false;
+      for (auto& e : shliMap) e.valid = false;
+    };
+    auto killReg = [&](unsigned w) {
+      if (w >= 32) return;
+      addMap[w].valid = false;
+      shliMap[w].valid = false;
+      for (unsigned r = 0; r < 32; ++r) {
+        if (addMap[r].valid && (addMap[r].baseReg == w || addMap[r].idxReg == w))
+          addMap[r].valid = false;
+        if (shliMap[r].valid && shliMap[r].srcReg == w)
+          shliMap[r].valid = false;
+      }
+    };
+    for (size_t i = 0; i < n; ++i) {
+      auto& ins = code[i];
+      const auto& op = ins.opcode;
+      auto& a = ins.args;
+      if (g.inCall[i] || ins.symbolic || op == "LABEL" || op == "END" ||
+          op == "PC_TABLE" || op == "VF") {
+        clearAll();
+        continue;
+      }
+      // 1. Fold LD_IO/ST_IO [tmp], #0 -> LD/ST [base], idx
+      //    Note: A5 LD/ST scales the index register by (1 << btype) bytes:
+      //    - btype == 0 (b8):  unscaled byte offset -> use ADD's idx directly.
+      //    - btype in {1,2,3}: scaled by 2/4/8 -> only fold when ADD's operand
+      //      was shifted left by exactly btype from a still-live unshifted register.
+      if ((op == "LD_IO" || op == "ST_IO") && !ins.frameArgument &&
+          a.size() >= 4 && a[1].virt && !a[2].virt && a[2].value == 0 && !a[3].virt &&
+          (a.size() < 5 || (!a[4].virt && a[4].value == 0))) {
+        unsigned addrR = reg(a[1]);
+        int64_t btype = a[3].value;
+        if (addrR < 32 && addMap[addrR].valid) {
+          const auto& ai = addMap[addrR];
+          bool canFold = false;
+          Operand ldBase{0}, ldIdx{0};
+          if (btype == 0) {
+            canFold = true;
+            ldBase = ai.baseOp;
+            ldIdx = ai.idxOp;
+          } else if (btype >= 1 && btype <= 3) {
+            if (ai.idxReg < 32 && shliMap[ai.idxReg].valid &&
+                shliMap[ai.idxReg].pos == unsigned(btype)) {
+              canFold = true;
+              ldBase = ai.baseOp;
+              ldIdx = shliMap[ai.idxReg].srcOp;
+            } else if (ai.baseReg < 32 && shliMap[ai.baseReg].valid &&
+                       shliMap[ai.baseReg].pos == unsigned(btype)) {
+              canFold = true;
+              ldBase = ai.idxOp;
+              ldIdx = shliMap[ai.baseReg].srcOp;
+            }
+          }
+          if (canFold) {
+            ins.opcode = (op == "LD_IO") ? "LD" : "ST";
+            ins.frameArgument = false;
+            std::vector<Operand> na;
+            na.reserve(a.size());
+            na.push_back(a[0]);
+            na.push_back(ldBase);
+            na.push_back(ldIdx);
+            na.push_back(a[3]);
+            if (a.size() >= 5) na.push_back(a[4]);
+            if (op == "LD_IO" && a.size() >= 6) na.push_back(a[5]);
+            a = std::move(na);
+          }
+        }
+      }
+      // 2. Fold SHRI #32; SHLI #32; OR dst, tmp, lo -> INSERT dst, lo, #0, #31
+      if (i >= 2 && op == "OR" && a.size() == 3 && a[0].virt && a[1].virt && a[2].virt &&
+          !erase2d[i - 1] && !erase2d[i - 2]) {
+        const auto& s1 = code[i - 2];
+        const auto& s2 = code[i - 1];
+        if (!g.inCall[i - 1] && !g.inCall[i - 2] &&
+            s1.opcode == "SHRI" && s1.args.size() == 3 && s1.args[0].virt &&
+            !s1.args[1].virt && s1.args[1].value == 32 && !s1.args[2].virt && s1.args[2].value == 1 &&
+            s2.opcode == "SHLI" && s2.args.size() >= 2 && s2.args[0].virt &&
+            !s2.args[1].virt && s2.args[1].value == 32 && (s2.args.size() == 2 || s2.args[2].value == 3) &&
+            reg(s1.args[0]) == reg(s2.args[0])) {
+          unsigned tmpR = reg(s1.args[0]);
+          unsigned dstR = reg(a[0]), r1 = reg(a[1]), r2 = reg(a[2]);
+          if (dstR == tmpR && ((r1 == tmpR && r2 != tmpR) || (r2 == tmpR && r1 != tmpR))) {
+            Operand loOp = (r1 == tmpR) ? a[2] : a[1];
+            unsigned loR = reg(loOp);
+            if ((knownIn2d[i][loR] >> 32) == 0) {
+              erase2d[i - 2] = true;
+              erase2d[i - 1] = true;
+              anyErase2d = true;
+              ins.opcode = "INSERT";
+              ins.args = {a[0], loOp, Operand(0), Operand(31)};
+            }
+          }
+        }
+      }
+      // 3. Fold SHLI tmp, #pos; OR base, base, tmp -> INSERT base, src, #pos, #(w-1)
+      if (op == "OR" && a.size() == 3 && a[0].virt && a[1].virt && a[2].virt) {
+        unsigned dstR = reg(a[0]), r1 = reg(a[1]), r2 = reg(a[2]);
+        auto tryFoldOr = [&](unsigned baseR, unsigned tmpR) -> bool {
+          if (dstR != baseR || baseR == tmpR || !shliMap[tmpR].valid) return false;
+          const auto& si = shliMap[tmpR];
+          unsigned pos = si.pos;
+          if (pos < 1 || pos >= 64) return false;
+          unsigned w = unsigned(std::min<unsigned>(32, 64 - pos));
+          uint64_t lowM = (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+          uint64_t fm = lowM << pos;
+          if ((knownIn2d[i][baseR] & fm) != 0) return false;
+          if (pos + w < 64 && (knownIn2d[si.defIdx][si.srcReg] & ~lowM) != 0) return false;
+          ins.opcode = "INSERT";
+          ins.args = {a[0], si.srcOp, Operand(int64_t(pos)), Operand(int64_t(w - 1))};
+          return true;
+        };
+        if (!tryFoldOr(r1, r2)) tryFoldOr(r2, r1);
+      }
+
+      // Record SHLI from preceding ADDI copy (or self) before updating kills.
+      // Check if this instruction is ADDI tmp, src, #0 -> record in shliMap? No, track SHLI directly!
+      bool isAdd = (op == "ADD" && a.size() == 3 && a[0].virt && a[1].virt && a[2].virt);
+      bool isShli = (op == "SHLI" && a.size() >= 2 && a[0].virt && !a[1].virt &&
+                     a[1].value >= 1 && a[1].value < 64 &&
+                     (a.size() == 2 || (!a[2].virt && a[2].value == 3)));
+      Operand addB{0}, addI{0};
+      unsigned addD = 0, addBR = 0, addIR = 0;
+      if (isAdd) {
+        addD = reg(a[0]);
+        addB = a[1]; addI = a[2];
+        addBR = reg(a[1]); addIR = reg(a[2]);
+      }
+      bool shliFromCopy = false;
+      Operand shliSrc{0};
+      unsigned shliDstR = 0, shliSrcR = 0, shliPos = 0;
+      if (isShli && i >= 1 && !g.inCall[i - 1] && !erase2d[i - 1] &&
+          code[i - 1].opcode == "ADDI" && code[i - 1].args.size() == 3 &&
+          code[i - 1].args[0].virt && code[i - 1].args[1].virt &&
+          !code[i - 1].args[2].virt && code[i - 1].args[2].value == 0 &&
+          reg(code[i - 1].args[0]) == reg(a[0]) &&
+          reg(code[i - 1].args[1]) != reg(a[0])) {
+        shliFromCopy = true;
+        shliDstR = reg(a[0]);
+        shliSrc = code[i - 1].args[1];
+        shliSrcR = reg(shliSrc);
+        shliPos = unsigned(a[1].value);
+      }
+
+      Effects e = effects(ins.opcode);
+      for (unsigned j = 0; j < a.size(); ++j) {
+        if ((e.defs & (1u << j)) || (j == 0 && isRMW(ins.opcode)))
+          killReg(reg(a[j]));
+      }
+      if (isAdd && addD != addBR && addD != addIR && addD < 32) {
+        addMap[addD] = AddInfo{true, addB, addI, addBR, addIR};
+      }
+      if (shliFromCopy && shliDstR < 32) {
+        shliMap[shliDstR] = ShliInfo{true, shliSrc, shliSrcR, shliPos, i - 1};
+      }
+    }
+    if (anyErase2d) {
+      std::vector<Instruction> out;
+      out.reserve(n);
+      for (size_t i = 0; i < n; ++i)
+        if (!erase2d[i]) out.push_back(std::move(code[i]));
+      code.swap(out);
+    }
+  }
+
   // --- Sub-pass 3: Global copy prop, reverse copy prop, forward/backward coalescing & global DCE ---
-  for (unsigned iter = 0; iter < 6; ++iter) {
+  for (unsigned iter = 0; iter < 12; ++iter) {
     struct Access { uint32_t read = 0, write = 0; bool barrier = false; bool fixedDef = false; size_t branch = 0; bool fall = true; };
     const size_t n = code.size();
     std::vector<Access> access(n);
@@ -3812,18 +4892,19 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
 
     bool changed = false;
     // 0. Global CFG forward copy propagation for ADDI Xd, Xs, #0.
+    using CopyState = std::array<uint8_t, 32>; // 0=Top, 1..28=source phys reg, 255=Bottom
+    CopyState topState{}, botState{};
+    topState.fill(0);
+    botState.fill(255);
+    std::vector<CopyState> copyIn(n, topState), copyOut(n, topState);
+    bool anyCopyProp = false;
     {
       auto g = buildCFG();
-      using CopyState = std::array<uint8_t, 32>; // 0=Top, 1..28=source phys reg, 255=Bottom
-      CopyState topState{}, botState{};
-      topState.fill(0);
-      botState.fill(255);
       auto meetCopy = [](uint8_t a, uint8_t b) -> uint8_t {
         if (a == 0) return b;
         if (b == 0) return a;
         return (a == b) ? a : 255;
       };
-      std::vector<CopyState> copyIn(n, topState), copyOut(n, topState);
       for (size_t i = 0; i < n; ++i) {
         if (i == 0 || !g.reachable[i]) {
           copyIn[i] = botState;
@@ -3903,6 +4984,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         }
         if (rewrote) {
           changed = true;
+          anyCopyProp = true;
           uint32_t newRead = 0;
           for (unsigned j = 0; j < ma.size(); ++j) {
             if (!(e.regs & (1u << j)) || (e.defs & (1u << j))) continue;
@@ -3935,23 +5017,115 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     };
     recomputeLiveness();
 
-    // 1. Global DCE FIRST (using fresh exact liveness):
-    // delete dead pure ops, dead MOVK/SHLI/SHRI, dead frame/X29 loads, dead ADDI X29, and identity copies.
+    // 1. Global DCE FIRST (using fresh exact liveness) + Global CFG dead spill-store elimination:
+    // delete dead pure ops, dead MOVK/SHLI/SHRI/SBITSET/INSERT, dead frame/X29 loads,
+    // dead ADDI X29, dead direct spill-slot ST_IO [X29], #off, and identity copies.
     std::vector<bool> erased(n, false);
     bool anyDCE = false;
+    {
+      bool safeSpill = true;
+      std::map<int64_t, unsigned> slotIdx;
+      for (size_t i = 0; i < n && safeSpill; ++i) {
+        const auto& ins = code[i];
+        if ((access[i].write & (1u << 29)) != 0) { safeSpill = false; break; }
+        if ((ins.opcode == "LDP" || ins.opcode == "STP") && ins.args.size() >= 3 &&
+            !ins.args[2].virt && ins.args[2].value == 29) {
+          safeSpill = false;
+          break;
+        }
+        if ((ins.opcode == "ST_IO" || ins.opcode == "LD_IO") && !ins.frameArgument &&
+            ins.args.size() >= 4 && !ins.args[1].virt && ins.args[1].value == 29 &&
+            !ins.args[2].virt && !ins.args[3].virt) {
+          int64_t off = ins.args[2].value;
+          if (isDirectSpillOff(off, spillBase)) {
+            if (ins.args[3].value != 3) { safeSpill = false; break; }
+            slotIdx.emplace(off, unsigned(slotIdx.size()));
+          }
+        }
+      }
+      const unsigned numSlots = unsigned(slotIdx.size());
+      if (safeSpill && numSlots > 0 && numSlots <= 512) {
+        const unsigned words = (numSlots + 63u) / 64u;
+        std::vector<uint64_t> sLive(n * words, 0ULL);
+        std::vector<int> instSlot(n, -1);
+        std::vector<uint8_t> instKind(n, 0); // 1=LD, 2=ST
+        for (size_t i = 0; i < n; ++i) {
+          const auto& ins = code[i];
+          if ((ins.opcode == "ST_IO" || ins.opcode == "LD_IO") && !ins.frameArgument &&
+              ins.args.size() >= 4 && !ins.args[1].virt && ins.args[1].value == 29 &&
+              !ins.args[2].virt && !ins.args[3].virt && ins.args[3].value == 3) {
+            auto it = slotIdx.find(ins.args[2].value);
+            if (it != slotIdx.end()) {
+              instSlot[i] = int(it->second);
+              instKind[i] = (ins.opcode == "LD_IO") ? 1 : 2;
+            }
+          }
+        }
+        std::vector<uint64_t> tmp(words, 0ULL);
+        bool sChanged = true;
+        while (sChanged) {
+          sChanged = false;
+          for (size_t i = n; i--;) {
+            std::fill(tmp.begin(), tmp.end(), 0ULL);
+            if (access[i].fall && i + 1 < n) {
+              const uint64_t* src = &sLive[(i + 1) * words];
+              for (unsigned w = 0; w < words; ++w) tmp[w] |= src[w];
+            }
+            if (access[i].branch < n) {
+              const uint64_t* src = &sLive[access[i].branch * words];
+              for (unsigned w = 0; w < words; ++w) tmp[w] |= src[w];
+            }
+            if (instKind[i] == 2) {
+              unsigned s = unsigned(instSlot[i]);
+              tmp[s >> 6] &= ~(uint64_t{1} << (s & 63u));
+            } else if (instKind[i] == 1) {
+              unsigned s = unsigned(instSlot[i]);
+              tmp[s >> 6] |= (uint64_t{1} << (s & 63u));
+            }
+            uint64_t* dst = &sLive[i * words];
+            for (unsigned w = 0; w < words; ++w) {
+              if (dst[w] != tmp[w]) {
+                dst[w] = tmp[w];
+                sChanged = true;
+              }
+            }
+          }
+        }
+        for (size_t i = 0; i < n; ++i) {
+          if (instKind[i] != 2) continue;
+          unsigned s = unsigned(instSlot[i]);
+          uint64_t mask = uint64_t{1} << (s & 63u);
+          bool liveAfterSlot = false;
+          if (access[i].fall && i + 1 < n && (sLive[(i + 1) * words + (s >> 6)] & mask))
+            liveAfterSlot = true;
+          if (access[i].branch < n && (sLive[access[i].branch * words + (s >> 6)] & mask))
+            liveAfterSlot = true;
+          if (!liveAfterSlot) {
+            erased[i] = true;
+            anyDCE = true;
+          }
+        }
+      }
+    }
     for (size_t i = 0; i < n; ++i) {
-      if (access[i].barrier || access[i].fixedDef) continue;
+      if (erased[i] || access[i].barrier || access[i].fixedDef) continue;
       const auto& ins = code[i];
       const auto& op = ins.opcode;
       const auto& a = ins.args;
-      if (op == "ADDI" && pure(ins) && !a[2].value && reg(a[0]) == reg(a[1])) {
-        erased[i] = true;
-        anyDCE = true;
-        continue;
+      if (op == "ADDI" && pure(ins) && !a[2].value) {
+        unsigned d = reg(a[0]), s = reg(a[1]);
+        uint8_t cd = copyIn[i][d], cs = copyIn[i][s];
+        if (d == s || (!anyCopyProp && (cd == s || (cd >= 1 && cd <= 28 && cd == cs)))) {
+          erased[i] = true;
+          anyDCE = true;
+          continue;
+        }
       }
       bool deadable = pure(ins) ||
                       (op == "ADDI" && a.size() == 3 && a[0].virt && !a[1].virt && a[1].value == 29 && !a[2].virt) ||
-                      ((op == "MOVK" || op == "SHLI" || op == "SHRI") && !a.empty() && a[0].virt) ||
+                      ((op == "MOVK" || op == "SHLI" || op == "SHRI" || op == "SHL" || op == "SHR" ||
+                        op == "SBITSET0" || op == "SBITSET1" || op == "INSERT" || op == "INSERTI") &&
+                       !a.empty() && a[0].virt) ||
                       (op == "LD_IO" && a.size() == 4 && a[0].virt && !a[1].virt &&
                        ((ins.frameArgument && a[1].value == 0) || (!ins.frameArgument && a[1].value == 29)));
       if (deadable && !(liveAfter(i) & (1u << reg(a[0])))) {
@@ -3976,8 +5150,9 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       uint32_t revDirty = 0;
       bool anyRev = false;
       for (size_t i = 0; i < n; ++i) {
+        if (access[i].barrier) { revDirty = 0; continue; }
         const auto& mv = code[i];
-        if (access[i].barrier || mv.opcode != "ADDI" || !pure(mv) || mv.args[2].value) continue;
+        if (mv.opcode != "ADDI" || !pure(mv) || mv.args[2].value) continue;
         unsigned dst = reg(mv.args[0]), src = reg(mv.args[1]);
         if (dst == src) continue;
         uint32_t dstBit = 1u << dst, srcBit = 1u << src;
@@ -4040,51 +5215,142 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       if (anyRev) recomputeLiveness();
     }
 
-    // 2. Forward dead-src copy coalescing + enhanced backward coalescing (never touching dirty regs).
+    // 2. Forward dead-src copy coalescing + enhanced backward coalescing (per-BB dirtyRegs).
     uint32_t dirtyRegs = 0;
     for (size_t i = 0; i < n; ++i) {
+      if (access[i].barrier) { dirtyRegs = 0; continue; }
       if (erased[i]) continue;
       const auto& mv = code[i];
-      if (access[i].barrier || mv.opcode != "ADDI" || !pure(mv) || mv.args[2].value) continue;
+      if (mv.opcode != "ADDI" || !pure(mv) || mv.args[2].value) continue;
       unsigned dst = reg(mv.args[0]), src = reg(mv.args[1]);
       uint32_t dstBit = 1u << dst, srcBit = 1u << src;
       if ((dirtyRegs & (dstBit | srcBit)) || dst == src) continue;
       if (liveAfter(i) & srcBit) continue;
 
-      // Try backward coalescing into a single-def producer (pure or LD_IO/LD/MOV_SPR2X)
+      // Try backward coalescing into a single-def producer (pure or LD_IO/LD/MOV_SPR2X),
+      // safely renaming intermediate reads and RMW chains (e.g. MOVI+MOVK, SHLI, INSERT, ST_IO)
+      // of src to dst whenever dst is untouched in (k, i).
       bool didCoalesce = false;
       for (size_t k = i; k--;) {
         if (erased[k]) continue;
         const auto& x = access[k];
         if (x.barrier || x.fixedDef) break;
-        if (x.write & srcBit) {
-          const auto& prod = code[k];
-          auto pe = effects(prod.opcode);
-          if (pe.defs == 1 && !isRMW(prod.opcode) && !prod.args.empty() && prod.args[0].virt &&
-              !(x.write & dstBit) && (pure(prod) || !(x.read & dstBit))) {
-            code[k].args[0] = mv.args[0];
-            access[k].write = (access[k].write & ~srcBit) | dstBit;
-            erased[i] = true;
-            dirtyRegs |= dstBit | srcBit;
-            didCoalesce = true;
-            changed = true;
+        const auto& cand = code[k];
+        auto ce = effects(cand.opcode);
+        bool candRmwSrc = isRMW(cand.opcode) && !cand.args.empty() &&
+                          cand.args[0].virt && reg(cand.args[0]) == src;
+        if ((x.write & srcBit) && !candRmwSrc) {
+          if (ce.defs == 1 && !isRMW(cand.opcode) && !cand.args.empty() && cand.args[0].virt &&
+              !(x.write & dstBit) && (pure(cand) || !(x.read & dstBit))) {
+            // Verify all intermediate uses/RMWs of src in (k, i) have virtual operands.
+            bool canRenameAll = true;
+            for (size_t m = k + 1; m < i; ++m) {
+              if (erased[m]) continue;
+              if (!((access[m].read | access[m].write) & srcBit)) continue;
+              const auto& ins = code[m];
+              auto e = effects(ins.opcode);
+              for (unsigned j = 0; j < ins.args.size(); ++j) {
+                if ((e.regs & (1u << j)) && reg(ins.args[j]) == src && !ins.args[j].virt) {
+                  canRenameAll = false;
+                  break;
+                }
+              }
+              if (!canRenameAll) break;
+            }
+            if (canRenameAll) {
+              code[k].args[0] = mv.args[0];
+              access[k].write = (access[k].write & ~srcBit) | dstBit;
+              for (size_t m = k + 1; m < i; ++m) {
+                if (erased[m]) continue;
+                if (!((access[m].read | access[m].write) & srcBit)) continue;
+                auto& ins = code[m];
+                auto e = effects(ins.opcode);
+                for (unsigned j = 0; j < ins.args.size(); ++j) {
+                  if ((e.regs & (1u << j)) && ins.args[j].virt && reg(ins.args[j]) == src)
+                    ins.args[j] = mv.args[0];
+                }
+                if (access[m].read & srcBit) access[m].read = (access[m].read & ~srcBit) | dstBit;
+                if (access[m].write & srcBit) access[m].write = (access[m].write & ~srcBit) | dstBit;
+              }
+              erased[i] = true;
+              dirtyRegs |= dstBit | srcBit;
+              didCoalesce = true;
+              changed = true;
+            }
           }
           break;
         }
-        if (((x.read | x.write) & dstBit) || (x.read & srcBit)) break;
+        if ((x.read | x.write) & dstBit) break;
+        if (x.write & srcBit) {
+          // candRmwSrc is true here; continue scanning back for the initial def of src.
+          continue;
+        }
       }
       if (didCoalesce) continue;
 
       // Try forward dead-src coalescing within basic block:
       // rename dst -> src up to the point where dst dies or is overwritten.
+      // Also handles terminal read-only renames when the final instruction `m`:
+      //   (a) redefines `dst` (non-RMW) while reading `dst` (e.g. ADD Xd, Xx, Xd), or
+      //   (b) purely defines `src` while reading `dst` and `dst` dies at `m` (e.g. ZEROEXT Xs, Xd).
       size_t endIdx = n;
+      bool renameReadAtEnd = false;
       bool canForward = true;
       for (size_t m = i + 1; m < n; ++m) {
         if (erased[m]) continue;
         if (access[m].barrier || access[m].fixedDef) { canForward = false; break; }
-        if ((access[m].read | access[m].write) & srcBit) { canForward = false; break; }
         const auto& ins = code[m];
         auto e = effects(ins.opcode);
+        bool rmwM = isRMW(ins.opcode);
+        bool readsSrc = (access[m].read & srcBit) != 0;
+        bool writesSrc = (access[m].write & srcBit) != 0;
+        bool readsDst = (access[m].read & dstBit) != 0;
+        bool writesDst = (access[m].write & dstBit) != 0;
+        if (readsSrc) { canForward = false; break; }
+        if (writesSrc) {
+          // Pure def of src (not touching dst's def) where dst dies right here:
+          // e.g. ADDI X9, X8, #0; SHLI X9, #9; ZEROEXT X8, X9 -> SHLI X8, #9; ZEROEXT X8, X8.
+          if (!writesDst && !rmwM && !(liveAfter(m) & dstBit)) {
+            bool readOpsVirt = true;
+            for (unsigned j = 0; j < ins.args.size(); ++j) {
+              if ((e.regs & (1u << j)) && !(e.defs & (1u << j)) &&
+                  reg(ins.args[j]) == dst && !ins.args[j].virt) {
+                readOpsVirt = false;
+                break;
+              }
+            }
+            if (readOpsVirt) {
+              endIdx = m;
+              renameReadAtEnd = readsDst;
+              break;
+            }
+          }
+          canForward = false;
+          break;
+        }
+        // Check if m redefines dst (non-RMW) while also reading dst:
+        // e.g. ADDI X15, X17, #0; SHLI X15, #1; ADD X15, X8, X15 -> SHLI X17, #1; ADD X15, X8, X17.
+        if (writesDst && !rmwM) {
+          if (!readsDst) {
+            endIdx = m;
+            break;
+          }
+          bool readOpsVirt = true;
+          for (unsigned j = 0; j < ins.args.size(); ++j) {
+            if ((e.regs & (1u << j)) && !(e.defs & (1u << j)) &&
+                reg(ins.args[j]) == dst && !ins.args[j].virt) {
+              readOpsVirt = false;
+              break;
+            }
+          }
+          if (readOpsVirt) {
+            endIdx = m;
+            renameReadAtEnd = true;
+            break;
+          }
+          canForward = false;
+          break;
+        }
         for (unsigned j = 0; j < ins.args.size(); ++j) {
           if ((e.regs & (1u << j)) && reg(ins.args[j]) == dst && !ins.args[j].virt) {
             canForward = false;
@@ -4092,11 +5358,9 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           }
         }
         if (!canForward) break;
-        bool pureDefDst = (access[m].write & dstBit) && !(access[m].read & dstBit);
-        if (pureDefDst) { endIdx = m; break; }
         if (!(liveAfter(m) & dstBit)) { endIdx = m + 1; break; }
       }
-      if (canForward && endIdx <= n && endIdx > i + 1) {
+      if (canForward && (endIdx > i + 1 || renameReadAtEnd) && endIdx <= n) {
         for (size_t m = i + 1; m < endIdx; ++m) {
           if (erased[m]) continue;
           auto& ins = code[m];
@@ -4108,9 +5372,136 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           if (access[m].read & dstBit) access[m].read = (access[m].read & ~dstBit) | srcBit;
           if (access[m].write & dstBit) access[m].write = (access[m].write & ~dstBit) | srcBit;
         }
+        if (renameReadAtEnd && endIdx < n && !erased[endIdx]) {
+          auto& ins = code[endIdx];
+          auto e = effects(ins.opcode);
+          for (unsigned j = 0; j < ins.args.size(); ++j) {
+            if ((e.regs & (1u << j)) && !(e.defs & (1u << j)) &&
+                ins.args[j].virt && reg(ins.args[j]) == dst)
+              ins.args[j] = mv.args[1];
+          }
+          if (access[endIdx].read & dstBit)
+            access[endIdx].read = (access[endIdx].read & ~dstBit) | srcBit;
+        }
         erased[i] = true;
         dirtyRegs |= dstBit | srcBit;
         changed = true;
+      }
+    }
+
+    // 2b. Same-register SHLI+SHLI and SHRI+SHRI chain folding within basic blocks.
+    // After ZEROEXT elision and copy coalescing, SHLI X, #a; SHLI X, #b folds to SHLI X, #(a+b).
+    for (size_t i = 0; i < n; ++i) {
+      if (erased[i] || access[i].barrier || access[i].fixedDef) continue;
+      auto& ins = code[i];
+      const auto& op = ins.opcode;
+      const auto& a = ins.args;
+      bool isShl = (op == "SHLI" && a.size() >= 2 && a[0].virt && !a[1].virt &&
+                    (a.size() == 2 || a[2].value == 3) && a[1].value >= 0 && a[1].value < 64);
+      bool isShr = (op == "SHRI" && a.size() == 3 && a[0].virt && !a[1].virt &&
+                    a[2].value == 1 && a[1].value >= 0 && a[1].value < 64);
+      if (!isShl && !isShr) continue;
+      unsigned r = reg(a[0]);
+      uint32_t rBit = 1u << r;
+      for (size_t j = i + 1; j < n; ++j) {
+        if (erased[j]) continue;
+        if (access[j].barrier || access[j].fixedDef) break;
+        const auto& nxt = code[j];
+        if (nxt.opcode == op && nxt.args.size() >= 2 && nxt.args[0].virt &&
+            reg(nxt.args[0]) == r && !nxt.args[1].virt &&
+            nxt.args[1].value >= 0 && nxt.args[1].value < 64 &&
+            ((isShl && (nxt.args.size() == 2 || nxt.args[2].value == 3)) ||
+             (isShr && nxt.args.size() == 3 && nxt.args[2].value == 1))) {
+          int64_t sum = a[1].value + nxt.args[1].value;
+          if (sum < 64) {
+            ins.args[1] = Operand(sum);
+            erased[j] = true;
+          } else {
+            code[j].opcode = "MOVI";
+            code[j].args = {nxt.args[0], Operand(0)};
+            erased[i] = true;
+          }
+          changed = true;
+          break;
+        }
+        if ((access[j].read | access[j].write) & rBit) break;
+      }
+    }
+
+    // 2b2. Fold ADDI Xd, Xs, #0; SHLI.b64 Xd, #1 -> ADD.s64 Xd, Xs, Xs (2 insns/2 cyc -> 1 insn/1 cyc).
+    for (size_t i = 0; i < n; ++i) {
+      if (erased[i] || access[i].barrier || access[i].fixedDef) continue;
+      const auto& mv = code[i];
+      if (mv.opcode != "ADDI" || !pure(mv) || mv.args[2].value != 0) continue;
+      unsigned dst = reg(mv.args[0]), src = reg(mv.args[1]);
+      if (dst == src || dst < 1 || dst > 28 || src < 1 || src > 28) continue;
+      uint32_t dstBit = 1u << dst, srcBit = 1u << src;
+      for (size_t j = i + 1; j < n; ++j) {
+        if (erased[j]) continue;
+        if (access[j].barrier || access[j].fixedDef) break;
+        const auto& nxt = code[j];
+        if (nxt.opcode == "SHLI" && nxt.args.size() >= 2 && nxt.args[0].virt &&
+            reg(nxt.args[0]) == dst && !nxt.args[1].virt && nxt.args[1].value == 1 &&
+            (nxt.args.size() == 2 || nxt.args[2].value == 3)) {
+          code[j].opcode = "ADD";
+          code[j].args = {nxt.args[0], mv.args[1], mv.args[1]};
+          access[j].read = srcBit;
+          access[j].write = dstBit;
+          erased[i] = true;
+          changed = true;
+          break;
+        }
+        if ((access[j].read | access[j].write) & dstBit) break;
+        if (access[j].write & srcBit) break;
+      }
+    }
+
+    // 2c. Local redundant CMP/CMPI CSE within basic blocks:
+    // If an identical CMP/CMPI already set CONDITION_FLAG and neither CC nor its
+    // source register(s) were modified in between, the second CMP/CMPI is a no-op.
+    {
+      int cmpKind = 0; // 0=none, 1=CMPI, 2=CMP
+      unsigned cmpR0 = 0, cmpR1 = 0;
+      int64_t cmpImm = 0, cmpCond = 0, cmpType = 0;
+      uint32_t cmpUseMask = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (erased[i]) continue;
+        if (access[i].barrier) { cmpKind = 0; continue; }
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        if (op == "CMPI" && a.size() == 3 && a[0].virt && !a[1].virt && !a[2].virt) {
+          unsigned r0 = reg(a[0]);
+          if (cmpKind == 1 && cmpR0 == r0 && cmpImm == a[1].value && cmpCond == a[2].value) {
+            erased[i] = true;
+            changed = true;
+            continue;
+          }
+          cmpKind = 1;
+          cmpR0 = r0;
+          cmpImm = a[1].value;
+          cmpCond = a[2].value;
+          cmpUseMask = 1u << r0;
+        } else if (op == "CMP" && a.size() == 4 && a[0].virt && a[1].virt &&
+                   !a[2].virt && !a[3].virt) {
+          unsigned r0 = reg(a[0]), r1 = reg(a[1]);
+          if (cmpKind == 2 && cmpR0 == r0 && cmpR1 == r1 &&
+              cmpCond == a[2].value && cmpType == a[3].value) {
+            erased[i] = true;
+            changed = true;
+            continue;
+          }
+          cmpKind = 2;
+          cmpR0 = r0;
+          cmpR1 = r1;
+          cmpCond = a[2].value;
+          cmpType = a[3].value;
+          cmpUseMask = (1u << r0) | (1u << r1);
+        } else if (op.find("CMP") != std::string::npos) {
+          cmpKind = 0;
+        } else if (cmpKind != 0 && (access[i].write & cmpUseMask)) {
+          cmpKind = 0;
+        }
       }
     }
 
@@ -4415,7 +5806,8 @@ void prunePrologue(MachineFunction& fn) {
   };
   auto isInPlace = [](const std::string& op) {
     return op == "MOVK" || op == "SHLI" || op == "SHRI" || op == "SHL" ||
-           op == "SHR" || op == "SBITSET0" || op == "SBITSET1";
+           op == "SHR" || op == "SBITSET0" || op == "SBITSET1" ||
+           op == "INSERT" || op == "INSERTI";
   };
   auto emitConst64 = [&](std::vector<Instruction>& out, Operand dst, uint64_t val, unsigned group) {
     out.push_back({"MOVI", {dst, int64_t(val & 0xffffULL)}, group});
@@ -4725,5 +6117,218 @@ void prunePrologue(MachineFunction& fn) {
     fn.body.swap(out);
     if (!changed) break;
   }
+}
+
+// Post-RA LDP / STP pairing pass (gated behind --opt-ldp-stp).
+// Pairs adjacent or nearby LD_IO.{b32,b64} and ST_IO.{b32,b64} instructions
+// within the same basic block that share the same base register and have
+// consecutive offsets (+4 for b32, +8 for b64) with the lower offset inside
+// the 6-bit signed byte immediate range [-32, 31], when no intervening
+// register or memory dependency conflicts.
+void pairLdpStp(MachineFunction& fn, const std::vector<unsigned>& regs) {
+  auto& code = fn.body;
+  if (code.size() < 2) return;
+  auto reg = [&](Operand x) -> unsigned {
+    return x.virt ? regs.at(x.value) : unsigned(x.value);
+  };
+  auto isRMW = [](const std::string& op) {
+    return op == "MOVK" || op == "SHLI" || op == "SHRI" ||
+           op == "SHL" || op == "SHR" || op == "SBITSET0" || op == "SBITSET1" ||
+           op == "INSERT" || op == "INSERTI";
+  };
+  auto isBlockBoundary = [](const Instruction& ins) -> bool {
+    const auto& op = ins.opcode;
+    if (ins.symbolic || ins.helper >= 0) return true;
+    if (op == "LABEL" || op == "END" || op == "PC_TABLE" || op == "VF" ||
+        op == "BAR" || op == "DSB" || op.rfind("JUMP", 0) == 0)
+      return true;
+    return false;
+  };
+  auto isMemWriteOrSync = [](const Instruction& ins) -> bool {
+    const auto& op = ins.opcode;
+    if (op == "ST" || op == "ST_IO" || op == "ST_DEV" || op == "STP" ||
+        op == "STI_IO_B32" || op == "DCCI" || op == "BAR" || op == "DSB" ||
+        op == "VF" || op == "PUSH_PB" || op == "MOV_X2SPR" ||
+        op.rfind("SET_", 0) == 0 || op.rfind("WAIT_", 0) == 0 ||
+        op.rfind("MOV_", 0) == 0 || op.rfind("ND_DMA", 0) == 0 ||
+        op.rfind("LOAD_L1", 0) == 0 || op.rfind("MMAD", 0) == 0 ||
+        op.rfind("FIX_L0C", 0) == 0)
+      return true;
+    return false;
+  };
+  auto isMemRead = [](const Instruction& ins) -> bool {
+    const auto& op = ins.opcode;
+    return op == "LD" || op == "LD_IO" || op == "LD_DEV" || op == "LDP" ||
+           op == "DC_PRELOADI" || op == "PRELOAD";
+  };
+
+  auto regReadWrite = [&](const Instruction& ins, uint32_t& rMask, uint32_t& wMask) -> bool {
+    rMask = 0;
+    wMask = 0;
+    Effects e;
+    try { e = effects(ins.opcode); } catch (const std::runtime_error&) { return false; }
+    bool rmw = isRMW(ins.opcode);
+    for (unsigned j = 0; j < ins.args.size(); ++j) {
+      if (!(e.regs & (1u << j))) continue;
+      unsigned r = reg(ins.args[j]);
+      if (r >= 32) return false;
+      bool isDef = (e.defs & (1u << j)) != 0;
+      if (isDef || (j == 0 && rmw)) wMask |= (1u << r);
+      if (!isDef || (j == 0 && rmw)) rMask |= (1u << r);
+    }
+    if ((ins.opcode == "LD" || ins.opcode == "ST" || ins.opcode == "LD_IO" ||
+         ins.opcode == "ST_IO") && ins.args.size() > 4 && ins.args[4].value) {
+      // Post-increment modifies base register (arg 1).
+      unsigned base = reg(ins.args[1]);
+      if (base < 32) wMask |= (1u << base);
+    }
+    return true;
+  };
+
+  auto isPairableLd = [&](const Instruction& ins, unsigned& dst, unsigned& base,
+                          int64_t& off, int64_t& btype, int64_t& ext) -> bool {
+    if (ins.opcode != "LD_IO" || ins.args.size() < 4 || ins.helper >= 0) return false;
+    if (ins.args.size() >= 5 && ins.args[4].value != 0) return false; // post-inc
+    if (ins.args[2].virt || ins.args[3].virt) return false;
+    btype = ins.args[3].value;
+    if (btype != 2 && btype != 3) return false; // b32 or b64
+    ext = (ins.args.size() >= 6 && !ins.args[5].virt) ? ins.args[5].value : 0;
+    if (ext != 0 && ext != 1) return false;
+    dst = reg(ins.args[0]);
+    base = reg(ins.args[1]);
+    off = ins.args[2].value;
+    return dst < 32 && base < 32;
+  };
+
+  auto isPairableSt = [&](const Instruction& ins, unsigned& src, unsigned& base,
+                          int64_t& off, int64_t& btype) -> bool {
+    if (ins.opcode != "ST_IO" || ins.args.size() < 4 || ins.helper >= 0) return false;
+    if (ins.args.size() >= 5 && ins.args[4].value != 0) return false; // post-inc
+    if (ins.args[2].virt || ins.args[3].virt) return false;
+    btype = ins.args[3].value;
+    if (btype != 2 && btype != 3) return false; // b32 or b64
+    src = reg(ins.args[0]);
+    base = reg(ins.args[1]);
+    off = ins.args[2].value;
+    return src < 32 && base < 32;
+  };
+
+  constexpr size_t kWindow = 16;
+  const size_t n = code.size();
+  std::vector<bool> erased(n, false);
+
+  size_t bbStart = 0;
+  while (bbStart < n) {
+    if (isBlockBoundary(code[bbStart])) {
+      ++bbStart;
+      continue;
+    }
+    size_t bbEnd = bbStart + 1;
+    while (bbEnd < n && !isBlockBoundary(code[bbEnd])) ++bbEnd;
+
+    for (size_t i = bbStart; i < bbEnd; ++i) {
+      if (erased[i]) continue;
+      unsigned d1 = 0, b1 = 0;
+      int64_t off1 = 0, bt1 = 0, ext1 = 0;
+
+      if (isPairableLd(code[i], d1, b1, off1, bt1, ext1)) {
+        // Cannot pair if first load overwrites base register.
+        if (d1 == b1) continue;
+        int64_t width = (bt1 == 3) ? 8 : 4;
+        size_t limit = std::min(bbEnd, i + 1 + kWindow);
+        uint32_t midRead = 0, midWrite = 0;
+        bool memBarrier = false;
+        for (size_t j = i + 1; j < limit; ++j) {
+          if (erased[j]) continue;
+          unsigned d2 = 0, b2 = 0;
+          int64_t off2 = 0, bt2 = 0, ext2 = 0;
+          bool match = !memBarrier &&
+                       isPairableLd(code[j], d2, b2, off2, bt2, ext2) &&
+                       b2 == b1 && bt2 == bt1 && ext2 == ext1 && d2 != d1 &&
+                       !((midWrite >> b1) & 1u);
+          if (match) {
+            int64_t lo = std::min(off1, off2);
+            if (std::abs(off2 - off1) == width && lo >= -32 && lo <= 31) {
+              bool canHoistJ = !(((midRead | midWrite) >> d2) & 1u);
+              bool canSinkI = !(((midRead | midWrite) >> d1) & 1u);
+              if (canHoistJ || canSinkI) {
+                Instruction ldp;
+                ldp.opcode = "LDP";
+                Operand opLo = (off1 < off2) ? code[i].args[0] : code[j].args[0];
+                Operand opHi = (off1 < off2) ? code[j].args[0] : code[i].args[0];
+                ldp.args = {opLo, opHi, code[i].args[1], Operand(lo), Operand(bt1), Operand(ext1)};
+                ldp.group = canHoistJ ? code[i].group : code[j].group;
+                ldp.frameArgument = code[i].frameArgument && code[j].frameArgument;
+                if (canHoistJ) {
+                  code[i] = std::move(ldp);
+                  erased[j] = true;
+                } else {
+                  code[j] = std::move(ldp);
+                  erased[i] = true;
+                }
+                break;
+              }
+            }
+          }
+          if (isMemWriteOrSync(code[j])) {
+            memBarrier = true;
+            break;
+          }
+          uint32_t rm = 0, wm = 0;
+          if (!regReadWrite(code[j], rm, wm)) break;
+          midRead |= rm;
+          midWrite |= wm;
+          if ((midWrite >> b1) & 1u) break;
+        }
+      } else if (isPairableSt(code[i], d1, b1, off1, bt1)) {
+        int64_t width = (bt1 == 3) ? 8 : 4;
+        size_t limit = std::min(bbEnd, i + 1 + kWindow);
+        uint32_t midWrite = 0;
+        for (size_t j = i + 1; j < limit; ++j) {
+          if (erased[j]) continue;
+          unsigned d2 = 0, b2 = 0;
+          int64_t off2 = 0, bt2 = 0;
+          bool match = isPairableSt(code[j], d2, b2, off2, bt2) &&
+                       b2 == b1 && bt2 == bt1 && !((midWrite >> b1) & 1u);
+          if (match) {
+            int64_t lo = std::min(off1, off2);
+            if (std::abs(off2 - off1) == width && lo >= -32 && lo <= 31) {
+              bool canHoistJ = !((midWrite >> d2) & 1u);
+              bool canSinkI = !((midWrite >> d1) & 1u);
+              if (canHoistJ || canSinkI) {
+                Instruction stp;
+                stp.opcode = "STP";
+                Operand opLo = (off1 < off2) ? code[i].args[0] : code[j].args[0];
+                Operand opHi = (off1 < off2) ? code[j].args[0] : code[i].args[0];
+                stp.args = {opLo, opHi, code[i].args[1], Operand(lo), Operand(bt1)};
+                stp.group = canHoistJ ? code[i].group : code[j].group;
+                if (canHoistJ) {
+                  code[i] = std::move(stp);
+                  erased[j] = true;
+                } else {
+                  code[j] = std::move(stp);
+                  erased[i] = true;
+                }
+                break;
+              }
+            }
+          }
+          // Conservatively stop at any memory op or sync between two stores.
+          if (isMemWriteOrSync(code[j]) || isMemRead(code[j])) break;
+          uint32_t rm = 0, wm = 0;
+          if (!regReadWrite(code[j], rm, wm)) break;
+          midWrite |= wm;
+          if ((midWrite >> b1) & 1u) break;
+        }
+      }
+    }
+    bbStart = bbEnd;
+  }
+
+  std::vector<Instruction> out;
+  out.reserve(n);
+  for (size_t i = 0; i < n; ++i)
+    if (!erased[i]) out.push_back(std::move(code[i]));
+  code.swap(out);
 }
 }

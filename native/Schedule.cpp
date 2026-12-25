@@ -28,6 +28,8 @@ enum class Kind : uint8_t {
   Barrier,
   PureScalar,
   FrameLoad,
+  SpillLoad,
+  SpillStore,
   MemLoad,
   MemStore,
   PipeOp,
@@ -35,16 +37,20 @@ enum class Kind : uint8_t {
   WaitSync,
 };
 
+constexpr uint64_t kCondBit = uint64_t(1) << 32;
+
 struct OpDesc {
   Kind kind = Kind::Barrier;
   Pipe pipe = Pipe::None;     // For PipeOp
   Pipe srcPipe = Pipe::None;  // For SetSync / WaitSync
   Pipe dstPipe = Pipe::None;  // For SetSync / WaitSync
-  uint32_t read = 0;
-  uint32_t write = 0;
+  uint64_t read = 0;
+  uint64_t write = 0;
   unsigned latency = 1;
   bool knownRegs = false;
   bool isSinglePipeBar = false;
+  int64_t spillOff = 0;
+  int64_t spillWidth = 0;
 };
 
 struct Node {
@@ -68,7 +74,7 @@ Pipe pipeFromId(int64_t id) {
   }
 }
 
-bool regBit(Operand op, const std::vector<unsigned>& regs, uint32_t& out) {
+bool regBit(Operand op, const std::vector<unsigned>& regs, uint64_t& out) {
   int64_t phys = -1;
   if (op.virt) {
     if (op.value < 0 || size_t(op.value) >= regs.size()) return false;
@@ -77,7 +83,7 @@ bool regBit(Operand op, const std::vector<unsigned>& regs, uint32_t& out) {
     phys = op.value;
   }
   if (phys < 0 || phys >= 32) return false;
-  out |= uint32_t(1) << unsigned(phys);
+  out |= uint64_t(1) << unsigned(phys);
   return true;
 }
 
@@ -128,7 +134,8 @@ OpDesc legacyPureEffects(const Instruction& inst, const std::vector<unsigned>& r
 // Full ISA-level instruction classification for A5 scalar/Cube/DMA/sync scheduling.
 // Unknown opcodes conservatively return Kind::Barrier with knownRegs=false.
 OpDesc analyze(const Instruction& inst, const std::vector<unsigned>& regs,
-               bool inCall, bool pipeAwareBar = false) {
+               bool inCall, bool pipeAwareBar = false,
+               uint64_t spillBase = ~uint64_t(0)) {
   OpDesc d;
   if (inCall || inst.symbolic || inst.helper >= 0) return d;
   const auto& op = inst.opcode;
@@ -171,6 +178,8 @@ OpDesc analyze(const Instruction& inst, const std::vector<unsigned>& regs,
     {"SHR",      {3u, 0u, 1u, 1u}},
     {"SBITSET0", {3u, 0u, 1u, 1u}},
     {"SBITSET1", {3u, 0u, 1u, 1u}},
+    {"INSERT",   {3u, 0u, 1u, 1u}},
+    {"INSERTI",  {1u, 0u, 1u, 1u}},
     {"ADDI",     {3u, 1u, 0u, 1u}},
     {"SUBI",     {3u, 1u, 0u, 1u}},
     {"MULI",     {3u, 1u, 0u, 4u}},
@@ -200,6 +209,36 @@ OpDesc analyze(const Instruction& inst, const std::vector<unsigned>& regs,
         d.latency = p.latency;
         return d;
       }
+    }
+    return OpDesc{};
+  }
+  // 2b. Condition-flag writers/readers (CMP/CMPI/SEL): model CONDITION_FLAG via
+  //     kCondBit so CMP/SEL chains stay inside the unified Pipe/Scalar DAG
+  //     without splitting scheduling windows (JUMPCI remains a hard barrier).
+  if (op == "CMP" && a.size() >= 2) {
+    if (fillRegs(inst, regs, 3u, 0u, 0u, d)) {
+      d.kind = Kind::PureScalar;
+      d.write |= kCondBit;
+      d.latency = 1;
+      return d;
+    }
+    return OpDesc{};
+  }
+  if (op == "CMPI" && a.size() >= 1) {
+    if (fillRegs(inst, regs, 1u, 0u, 0u, d)) {
+      d.kind = Kind::PureScalar;
+      d.write |= kCondBit;
+      d.latency = 1;
+      return d;
+    }
+    return OpDesc{};
+  }
+  if (op == "SEL" && a.size() >= 3 && a[0].virt) {
+    if (fillRegs(inst, regs, 7u, 1u, 0u, d)) {
+      d.kind = Kind::PureScalar;
+      d.read |= kCondBit;
+      d.latency = 1;
+      return d;
     }
     return OpDesc{};
   }
@@ -451,6 +490,27 @@ OpDesc analyze(const Instruction& inst, const std::vector<unsigned>& regs,
     return OpDesc{};
   }
 
+  // 5a. Compiler-private X29 register spill slots (negative offsets OR positive
+  //     offsets >= spillBase). Disjoint from user allocas and all GM/L1/L0/UB PipeOps.
+  auto isPrivateSpillOff = [&](int64_t off) -> bool {
+    if (off < 0) return true;
+    return spillBase != ~uint64_t(0) && static_cast<uint64_t>(off) >= spillBase;
+  };
+  if (!inst.frameArgument && (op == "LD_IO" || op == "ST_IO") && a.size() >= 4 &&
+      !a[1].virt && a[1].value == 29 && !a[2].virt && isPrivateSpillOff(a[2].value) &&
+      !a[3].virt && a[3].value >= 0 && a[3].value <= 3 &&
+      (a.size() < 5 || !a[4].value)) {
+    unsigned writeMask = (op == "LD_IO") ? 1u : 0u;
+    if (fillRegs(inst, regs, 3u, writeMask, 0u, d)) {
+      d.kind = (op == "LD_IO") ? Kind::SpillLoad : Kind::SpillStore;
+      d.latency = (op == "LD_IO") ? 10u : 1u;
+      d.spillOff = a[2].value;
+      d.spillWidth = int64_t(1) << a[3].value;
+      return d;
+    }
+    return OpDesc{};
+  }
+
   // 5b. Conservative mutable scalar loads & stores (strictly ordered against
   //     all stores, PipeOps, BARs, and syncs; free to overlap with independent
   //     PureScalar, FrameLoad, and other MemLoads to hide 10-cycle load-to-use).
@@ -508,6 +568,7 @@ OpDesc analyze(const Instruction& inst, const std::vector<unsigned>& regs,
     {"SET_L1_2D",   {3u, 0u, 0u}},
     {"DCCI",        {1u, 0u, 0u}},
     {"DC_PRELOADI", {1u, 0u, 0u}},
+    {"PRELOAD",     {3u, 0u, 0u}},
     {"NOP",         {0u, 0u, 0u}},
   };
   if (auto it = barrierTable.find(op); it != barrierTable.end()) {
@@ -546,6 +607,8 @@ bool canEnterPipeRegion(const OpDesc& d) {
   switch (d.kind) {
     case Kind::PureScalar:
     case Kind::FrameLoad:
+    case Kind::SpillLoad:
+    case Kind::SpillStore:
     case Kind::MemLoad:
     case Kind::MemStore:
     case Kind::PipeOp:
@@ -566,6 +629,17 @@ bool canEnterPipeRegion(const OpDesc& d) {
 bool hasDependency(const OpDesc& a, const OpDesc& b, bool allowScalarWaitOverlap) {
   // 1. Physical register RAW, WAR, WAW.
   if ((a.write & (b.read | b.write)) || (a.read & b.write)) return true;
+
+  // 1a. Exact byte-range ordering for private negative-offset X29 spill slots.
+  const bool aSpill = (a.kind == Kind::SpillLoad || a.kind == Kind::SpillStore);
+  const bool bSpill = (b.kind == Kind::SpillLoad || b.kind == Kind::SpillStore);
+  if (aSpill && bSpill) {
+    if (a.kind == Kind::SpillStore || b.kind == Kind::SpillStore) {
+      if (a.spillOff < b.spillOff + b.spillWidth &&
+          b.spillOff < a.spillOff + a.spillWidth)
+        return true;
+    }
+  }
 
   // 1b. Strict conservative memory ordering for mutable scalar loads/stores:
   //     - Never reorder any MemLoad/MemStore across any PipeOp, BAR, SetSync, or WaitSync.
@@ -604,7 +678,8 @@ bool hasDependency(const OpDesc& a, const OpDesc& b, bool allowScalarWaitOverlap
 
   // 4. Gate scalar hoisting ahead of WAIT_FLAG* when overlapScalarWaits is off.
   if (!allowScalarWaitOverlap && a.kind == Kind::WaitSync &&
-      (b.kind == Kind::PureScalar || b.kind == Kind::FrameLoad))
+      (b.kind == Kind::PureScalar || b.kind == Kind::FrameLoad ||
+       b.kind == Kind::SpillLoad || b.kind == Kind::SpillStore))
     return true;
 
   return false;
@@ -680,7 +755,7 @@ void overlapWriteback(MachineFunction& fn, const std::vector<unsigned>& regs) {
 // register RAW/WAR/WAW dependencies.
 void overlapScalarWaits(MachineFunction& fn, const std::vector<unsigned>& regs,
                         ScheduleStats* stats, bool pipeAwareBar = false,
-                        size_t maxLookahead = 32) {
+                        size_t maxLookahead = 32, uint64_t spillBase = ~uint64_t(0)) {
   auto& code = fn.body;
   if (code.size() < 2) return;
 
@@ -697,22 +772,34 @@ void overlapScalarWaits(MachineFunction& fn, const std::vector<unsigned>& regs,
   // and (when pipeAwareBar is enabled) single-pipe BAR <p> drain points.
   for (size_t w = code.size(); w-- > 0;) {
     if (inCall[w]) continue;
-    OpDesc wd = analyze(code[w], regs, false, pipeAwareBar);
+    OpDesc wd = analyze(code[w], regs, false, pipeAwareBar, spillBase);
     bool isWaitWindow = (wd.kind == Kind::WaitSync) ||
                         (pipeAwareBar && wd.isSinglePipeBar);
     if (!isWaitWindow || !wd.knownRegs) continue;
 
-    uint32_t blockedRead = wd.read;
-    uint32_t blockedWrite = wd.write;
+    uint64_t blockedRead = wd.read | kCondBit;
+    uint64_t blockedWrite = wd.write;
+    std::vector<std::pair<int64_t, int64_t>> blockedSpillStores;
     size_t waitPos = w;
     size_t limit = std::min(code.size(), w + 1 + maxLookahead);
 
     for (size_t k = w + 1; k < limit; ++k) {
       if (inCall[k] || isControlOrHardBarrier(code[k], pipeAwareBar)) break;
-      OpDesc kd = analyze(code[k], regs, false, pipeAwareBar);
+      OpDesc kd = analyze(code[k], regs, false, pipeAwareBar, spillBase);
       if (!kd.knownRegs) break;
 
-      bool hoistable = (kd.kind == Kind::PureScalar || kd.kind == Kind::FrameLoad);
+      bool spillOverlap = false;
+      if (kd.kind == Kind::SpillLoad) {
+        for (const auto& [sOff, sEnd] : blockedSpillStores) {
+          if (kd.spillOff < sEnd && sOff < kd.spillOff + kd.spillWidth) {
+            spillOverlap = true;
+            break;
+          }
+        }
+      }
+      bool hoistable = ((kd.kind == Kind::PureScalar && !((kd.read | kd.write) & kCondBit)) ||
+                        kd.kind == Kind::FrameLoad ||
+                        (kd.kind == Kind::SpillLoad && !spillOverlap));
       bool conflict = (kd.read & blockedWrite) ||
                       (kd.write & (blockedRead | blockedWrite));
       if (hoistable && !conflict) {
@@ -723,6 +810,8 @@ void overlapScalarWaits(MachineFunction& fn, const std::vector<unsigned>& regs,
       } else {
         blockedRead |= kd.read;
         blockedWrite |= kd.write;
+        if (kd.kind == Kind::SpillStore)
+          blockedSpillStores.push_back({kd.spillOff, kd.spillOff + kd.spillWidth});
       }
     }
   }
@@ -747,7 +836,7 @@ void scheduleScalarRange(MachineFunction& fn, size_t begin, std::vector<Node>& n
   }
   std::vector<Instruction> out;
   out.reserve(nodes.size());
-  uint32_t previous = 0;
+  uint64_t previous = 0;
   while (out.size() < nodes.size()) {
     size_t best = nodes.size();
     unsigned score = 0;
@@ -804,7 +893,8 @@ void schedulePipeRange(MachineFunction& fn, size_t begin, std::vector<Node>& nod
       if (n.desc.kind == Kind::SetSync) {
         // Wake downstream pipes / peer cores as early as possible.
         score += 96;
-      } else if (n.desc.kind == Kind::FrameLoad || n.desc.kind == Kind::MemLoad) {
+      } else if (n.desc.kind == Kind::FrameLoad || n.desc.kind == Kind::MemLoad ||
+                 n.desc.kind == Kind::SpillLoad) {
         // Launch long-latency scalar loads early to maximize MLP and hide load-to-use.
         score += 32;
       } else if (n.desc.kind == Kind::PipeOp && !n.desc.isSinglePipeBar) {
@@ -939,7 +1029,7 @@ void schedule(MachineFunction& fn, const std::vector<unsigned>& regs,
   // ahead of hard-wall waits (WAIT_FLAG_DEV*, WAIT_INTRA_BLOCK*, WAIT_FLAG*(..,S))
   // so schedulePipeRange can co-schedule them with the preceding pipe region.
   if (options.earlyPipeSignals && options.overlapScalarWaits)
-    overlapScalarWaits(fn, regs, sink, options.pipeAwareBar, waitLookahead);
+    overlapScalarWaits(fn, regs, sink, options.pipeAwareBar, waitLookahead, options.spillBase);
 
   std::vector<Node> nodes;
   bool inCall = false;
@@ -950,7 +1040,7 @@ void schedule(MachineFunction& fn, const std::vector<unsigned>& regs,
       const auto& inst = fn.body[i];
       if (inst.helper >= 0) inCall = true;
       bool barrier = isControlOrHardBarrier(inst, options.pipeAwareBar);
-      OpDesc desc = (inCall || barrier) ? OpDesc{} : analyze(inst, regs, false, options.pipeAwareBar);
+      OpDesc desc = (inCall || barrier) ? OpDesc{} : analyze(inst, regs, false, options.pipeAwareBar, options.spillBase);
       if (inst.opcode == "VF") inCall = false;
       bool include = canEnterPipeRegion(desc);
       if (!include || nodes.size() == maxWindow) {
@@ -992,7 +1082,7 @@ void schedule(MachineFunction& fn, const std::vector<unsigned>& regs,
   if (options.overlapParams) overlapParameters(fn);
   overlapWriteback(fn, regs);
   if (options.overlapScalarWaits)
-    overlapScalarWaits(fn, regs, sink, options.pipeAwareBar, waitLookahead);
+    overlapScalarWaits(fn, regs, sink, options.pipeAwareBar, waitLookahead, options.spillBase);
 
   mergeAdjacentBarAll(fn, regs);
 

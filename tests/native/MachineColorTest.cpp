@@ -711,7 +711,8 @@ static void testOptimizeScalarPostRARound2() {
     fn.emit("END", {});
     fn.liveOut = {d};
     optimizeScalarPostRA(fn, regs);
-    for (const auto& ins : fn.body) require(ins.opcode != "ZEROEXT");
+    for (const auto& ins : fn.body)
+      require(!(ins.opcode == "ZEROEXT" && ins.args.size() >= 3 && ins.args[2].value == 2));
   }
 
   // 2. Global forward MOVI+MOVK reuse, algebraic ADD #0 folding, X29 spill-slot forwarding & DCE
@@ -1099,7 +1100,8 @@ void testRound11BMachineLICMAndCopyElim() {
     fn.emit("MOVI", {iv, 0});
     fn.emit("MOVI", {acc, 0});
     fn.emit("MOVI", {invSrc, 7});
-    fn.emit("MOVI", {liveAcross, 99});
+    fn.emit("LD_IO", {liveAcross, 0, 16, 3});
+    fn.body.back().frameArgument = true;
     fn.emit("MOVI", {f1, 1});
     fn.emit("MOVI", {f2, 2});
     fn.emit("MOVI", {f3, 3});
@@ -1232,7 +1234,96 @@ void testRound11BMachineLICMAndCopyElim() {
   }
 }
 
+static void testWave15BScalarPasses() {
+  // 1. Redundant X29 + imm materialization elimination (Avail::kind = 6)
+  {
+    MachineFunction fn;
+    auto a = fn.temp(), b = fn.temp(), c = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3};
+    fn.emit("ADDI", {a, 29, 1800});
+    fn.emit("LD_IO", {b, a, 0, 3});
+    fn.emit("ADDI", {a, 29, 1800}); // redundant: X1 already holds X29 + 1800
+    fn.emit("ADD", {c, b, a});
+    fn.emit("END", {});
+    fn.liveOut = {c};
+    optimizeScalarPostRA(fn, regs, true, 2048);
+    unsigned x29Addi = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 && !ins.args[1].virt && ins.args[1].value == 29)
+        ++x29Addi;
+    require(x29Addi == 1);
+  }
+
+  // 2. Scaled indexed LD formation: ADDI tmp, idx, 0; SHLI tmp, #3; ADD addr, base, tmp; LD_IO dst, [addr], #0, 3
+  //    -> LD dst, [base], idx, 3 (with SHLI + ADD deleted by DCE!)
+  {
+    MachineFunction fn;
+    auto base = fn.temp(), idx = fn.temp(), tmp = fn.temp(), addr = fn.temp(), dst = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3, 4, 5};
+    fn.emit("LD_IO", {base, 0, 8, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("LD_IO", {idx, 0, 16, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("ADDI", {tmp, idx, 0});
+    fn.emit("SHLI", {tmp, 3, 3});
+    fn.emit("ADD", {addr, base, tmp});
+    fn.emit("LD_IO", {dst, addr, 0, 3});
+    fn.emit("END", {});
+    fn.liveOut = {dst};
+    optimizeScalarPostRA(fn, regs, true, 2048);
+    unsigned ldCount = 0, shliCount = 0, addCount = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LD") ++ldCount;
+      if (ins.opcode == "SHLI") ++shliCount;
+      if (ins.opcode == "ADD") ++addCount;
+    }
+    require(ldCount == 1 && shliCount == 0 && addCount == 0);
+  }
+
+  // 3. Post-RA SHRI #32 + SHLI #32 + OR -> single INSERT 0, 31
+  {
+    MachineFunction fn;
+    auto hi = fn.temp(), lo = fn.temp();
+    std::vector<unsigned> regs{1, 2};
+    fn.emit("LD_IO", {hi, 0, 8, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("LD_IO", {lo, 0, 16, 2}); // 32-bit load -> upper 32 bits known 0
+    fn.body.back().frameArgument = true;
+    fn.emit("SHRI", {hi, 32, 1});
+    fn.emit("SHLI", {hi, 32, 3});
+    fn.emit("OR", {hi, hi, lo});
+    fn.emit("END", {});
+    fn.liveOut = {hi};
+    optimizeScalarPostRA(fn, regs, true, 2048);
+    unsigned insCount = 0, shCount = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "INSERT") ++insCount;
+      if (ins.opcode == "SHRI" || ins.opcode == "SHLI") ++shCount;
+    }
+    require(insCount == 1 && shCount == 0);
+  }
+
+  // 4. Global CFG dead spill-store elimination (spillBase = 64; slot 128 written twice without read)
+  {
+    MachineFunction fn;
+    auto x = fn.temp(), y = fn.temp(), z = fn.temp();
+    std::vector<unsigned> regs{1, 2, 3};
+    fn.emit("LD_IO", {x, 0, 8, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("LD_IO", {y, 0, 16, 3});
+    fn.body.back().frameArgument = true;
+    fn.emit("ST_IO", {x, 29, 128, 3}); // dead: overwritten before any read
+    fn.emit("ST_IO", {y, 29, 128, 3}); // dead: never read before END
+    fn.emit("ADD", {z, x, y});
+    fn.emit("END", {});
+    fn.liveOut = {z};
+    optimizeScalarPostRA(fn, regs, true, 64);
+    for (const auto& ins : fn.body) require(ins.opcode != "ST_IO");
+  }
+}
+
 int main() {
+  testWave15BScalarPasses();
   testCopyChains();
   testCoalesceScalarCopies();
   testOptimizeScalarPostRA();

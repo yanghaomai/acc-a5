@@ -22,6 +22,7 @@
 #include <array>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -3041,8 +3042,10 @@ class CFGVectorSelector {
   VFOptions options;
   const llvm::DataLayout& dl;
   Type f32, s32, f16, bf16, s16, s8, pred;
-  struct AutoIncInfo { int ptrReg; int64_t stride32; };
+  struct AutoIncInfo { int ptrReg; int64_t stride32; int strideReg = -1; };
   std::unordered_map<const llvm::CallInst*, AutoIncInfo> autoIncPtr;
+  struct VagMemInfo { int encodedSn; int am; };
+  std::unordered_map<const llvm::CallInst*, VagMemInfo> vagMem;
   std::unordered_map<Value, int> promotedBasePtr;
   std::optional<uint32_t> scratch29Val;
   std::optional<std::pair<int, uint32_t>> scratchP7;
@@ -3221,6 +3224,7 @@ class CFGVectorSelector {
   BankRA vecRA, predRA, scalarRA;
   std::unordered_map<Value, unsigned> boundedZeroExt;
   std::vector<int> freeScalarRegs;
+  std::vector<int> freeVecRegs;
   std::unordered_map<uint32_t, int> hoistedConst;
   std::unordered_map<uint32_t, int> globalHoistedConst;
   std::unordered_set<const llvm::CallInst*> fusedPackB16;
@@ -3578,16 +3582,62 @@ class CFGVectorSelector {
     ra.liveIn = std::move(liveIn);
     ra.phiDef = std::move(phiDef);
 
+    // For hardware VLOOPV2 loops, backedge PHI copies execute even on the final
+    // iteration. Ensure each loop header PHI interferes with every value live-in
+    // to the loop exit (except its own backedge incoming value, which may coalesce
+    // with the PHI to make the backedge copy a no-op).
+    if (options.optVfCfg) {
+      auto addLoopExitInterf = [&](const llvm::BasicBlock* hdr,
+                                   const llvm::BasicBlock* latch,
+                                   const llvm::BasicBlock* exitBB) {
+        auto eit = bbIndex.find(exitBB);
+        if (eit == bbIndex.end()) return;
+        size_t ei = eit->second;
+        for (const auto& phi : hdr->phis()) {
+          int p = getVReg(&phi);
+          if (p < 0) continue;
+          int bIdx = phi.getBasicBlockIndex(latch);
+          int incV = (bIdx >= 0) ? getVReg(phi.getIncomingValue(bIdx)) : -1;
+          for (size_t w = 0; w < nWords; ++w) {
+            uint64_t bits = ra.liveIn[ei][w] & ~ra.phiDef[ei][w];
+            while (bits) {
+              int v = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+              bits &= bits - 1;
+              if (v != p && v != incV) addEdge(p, v);
+            }
+          }
+          for (const auto& ephi : exitBB->phis()) {
+            int lIdx = ephi.getBasicBlockIndex(latch);
+            if (lIdx < 0) continue;
+            int v = getVReg(ephi.getIncomingValue(lIdx));
+            if (v >= 0 && v != p && v != incV) addEdge(p, v);
+          }
+        }
+      };
+      for (size_t bi = 0; bi < rpo.size(); ++bi) {
+        if (auto sl = matchSimpleLoop(rpo[bi]))
+          addLoopExitInterf(rpo[bi], rpo[bi], sl->exitBB);
+        if (auto ol = matchOuterLoop(rpo[bi], bi))
+          addLoopExitInterf(rpo[bi], ol->latch, ol->exitBB);
+      }
+    }
+
     std::vector<std::vector<int>> hints(nV);
     for (auto* bb : rpo) {
       for (const auto& phi : bb->phis()) {
         int d = getVReg(&phi);
         if (d < 0) continue;
-        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
-          int u = getVReg(phi.getIncomingValue(i));
-          if (u >= 0 && u != d && !hasBit(adj[d], u)) {
-            hints[d].push_back(u);
-            hints[u].push_back(d);
+        size_t curBi = bbIndex.at(bb);
+        for (int pass = 0; pass < 2; ++pass) {
+          for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+            auto bit = bbIndex.find(phi.getIncomingBlock(i));
+            bool isBack = (bit != bbIndex.end() && bit->second >= curBi);
+            if ((pass == 0) != isBack) continue;
+            int u = getVReg(phi.getIncomingValue(i));
+            if (u >= 0 && u != d && !hasBit(adj[d], u)) {
+              hints[d].push_back(u);
+              hints[u].push_back(d);
+            }
           }
         }
       }
@@ -3611,15 +3661,66 @@ class CFGVectorSelector {
       }
     }
 
+    // Conservative Briggs coalescing for loop backedge PHIs so loop-carried
+    // accumulators share a physical register across iterations (eliminating
+    // backedge copies and preventing false VLOOPV2 exit-clobber rejections).
+    std::vector<int> uf(nV);
+    for (int i = 0; i < nV; ++i) uf[i] = i;
+    std::function<int(int)> findRep = [&](int x) -> int {
+      while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; }
+      return x;
+    };
+    if (options.optVfCfg && (bank == Bank::Vec || bank == Bank::Scalar)) {
+      for (auto* bb : rpo) {
+        size_t curBi = bbIndex.at(bb);
+        for (const auto& phi : bb->phis()) {
+          int d = getVReg(&phi);
+          if (d < 0) continue;
+          for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+            auto bit = bbIndex.find(phi.getIncomingBlock(i));
+            if (bit == bbIndex.end() || bit->second < curBi) continue;
+            int u = getVReg(phi.getIncomingValue(i));
+            if (u < 0) continue;
+            int rd = findRep(d), ru = findRep(u);
+            if (rd == ru || hasBit(adj[rd], ru)) continue;
+            int combDeg = 0;
+            for (size_t w = 0; w < nWords; ++w)
+              combDeg += __builtin_popcountll(adj[rd][w] | adj[ru][w]);
+            if (combDeg < ra.maxRegs) {
+              uf[ru] = rd;
+              for (size_t w = 0; w < nWords; ++w) {
+                uint64_t bits = adj[ru][w];
+                while (bits) {
+                  int nb = static_cast<int>(w * 64) + __builtin_ctzll(bits);
+                  bits &= bits - 1;
+                  clrBit(adj[nb], ru);
+                  if (nb != rd) {
+                    setBit(adj[nb], rd);
+                    setBit(adj[rd], nb);
+                  }
+                }
+                adj[ru][w] = 0;
+              }
+              hints[rd].insert(hints[rd].end(), hints[ru].begin(), hints[ru].end());
+            }
+          }
+        }
+      }
+    }
+
     // Chaitin-Briggs simplify-select graph coloring
     std::vector<int> deg(nV, 0);
     std::vector<bool> removed(nV, false);
-    for (int i = 0; i < nV; ++i)
+    int activeNodes = 0;
+    for (int i = 0; i < nV; ++i) {
+      if (findRep(i) != i) { removed[i] = true; continue; }
+      ++activeNodes;
       for (size_t w = 0; w < nWords; ++w) deg[i] += __builtin_popcountll(adj[i][w]);
+    }
 
     std::vector<int> stack;
-    stack.reserve(nV);
-    for (int step = 0; step < nV; ++step) {
+    stack.reserve(activeNodes);
+    for (int step = 0; step < activeNodes; ++step) {
       int pick = -1;
       for (int i = 0; i < nV; ++i) {
         if (!removed[i] && deg[i] < ra.maxRegs) { pick = i; break; }
@@ -3643,7 +3744,7 @@ class CFGVectorSelector {
 
     ra.color.assign(nV, -1);
     int rrCursor = 0;
-    for (int idx = nV - 1; idx >= 0; --idx) {
+    for (int idx = static_cast<int>(stack.size()) - 1; idx >= 0; --idx) {
       int v = stack[idx];
       uint64_t used = 0;
       for (size_t w = 0; w < nWords; ++w) {
@@ -3656,8 +3757,9 @@ class CFGVectorSelector {
       }
       int chosen = -1;
       for (int h : hints[v]) {
-        if (ra.color[h] >= 0 && !((used >> ra.color[h]) & 1ULL)) {
-          chosen = ra.color[h];
+        int rh = findRep(h);
+        if (ra.color[rh] >= 0 && !((used >> ra.color[rh]) & 1ULL)) {
+          chosen = ra.color[rh];
           break;
         }
       }
@@ -3679,6 +3781,9 @@ class CFGVectorSelector {
       }
       if (chosen < 0) return false;
       ra.color[v] = chosen;
+    }
+    for (int i = 0; i < nV; ++i) {
+      if (ra.color[i] < 0) ra.color[i] = ra.color[findRep(i)];
     }
     return true;
   }
@@ -4006,9 +4111,11 @@ class CFGVectorSelector {
     emit("SMOV", {dstSD, sn, 1});
   }
 
-  void emitEdgeCopies(const llvm::BasicBlock* from, const llvm::BasicBlock* to,
-                      const llvm::PHINode* skipPhi = nullptr,
-                      const std::unordered_set<const llvm::PHINode*>* skipPhis = nullptr) {
+  void emitEdgeCopies(
+      const llvm::BasicBlock* from, const llvm::BasicBlock* to,
+      const llvm::PHINode* skipPhi = nullptr,
+      const std::unordered_set<const llvm::PHINode*>* skipPhis = nullptr,
+      const std::unordered_map<const llvm::PHINode*, const llvm::PHINode*>* phiSrcOverride = nullptr) {
     struct VCopy { int dst; int src; };
     struct VRemat { int dst; Value src; };
     struct PCopy { int dst; int src; };
@@ -4025,6 +4132,10 @@ class CFGVectorSelector {
       int idx = phi.getBasicBlockIndex(from);
       if (idx < 0) continue;
       Value inc = canon(phi.getIncomingValue(idx));
+      if (phiSrcOverride) {
+        auto oit = phiSrcOverride->find(&phi);
+        if (oit != phiSrcOverride->end()) inc = canon(oit->second);
+      }
       if (llvm::isa<llvm::UndefValue>(inc)) continue;
       Bank b = classifyDef(phi);
       if (b == Bank::Vec) {
@@ -4624,6 +4735,20 @@ class CFGVectorSelector {
     int sc = sSrc(sel.getCondition(), 28);
     int vt = vReg(sel.getTrueValue());
     int vf = vReg(sel.getFalseValue());
+    if (vt == vf) {
+      if (dst != vt) emit("VMOV", {dst, vt});
+      return;
+    }
+    int vTmp = (dst != vt && dst != vf) ? dst
+             : (!freeVecRegs.empty() ? freeVecRegs[0] : -1);
+    if (vTmp >= 0 && options.optVfCfg) {
+      int pg = getAllTrueB32Pred();
+      emit("VDUPS", {vTmp, sc, pg});
+      emit("VCMPS_NE_I32", {0, vTmp, 0, pg});
+      scratchP0.reset();
+      emit("VSEL", {dst, vt, vf, 0});
+      return;
+    }
     if (dst == vt) {
       size_t brPos = curWord();
       emit("SCBZI_U32_NE", {sc, 0});
@@ -4718,8 +4843,16 @@ class CFGVectorSelector {
           }
         }
       }
+      if (auto it = vagMem.find(&inst); it != vagMem.end()) {
+        emit("VLD", {vReg(&inst), it->second.encodedSn, it->second.am, static_cast<int64_t>(dist)});
+        return;
+      }
       if (auto it = autoIncPtr.find(&inst); it != autoIncPtr.end()) {
-        emit("VLDI", {vReg(&inst), 32 + it->second.ptrReg, it->second.stride32, static_cast<int64_t>(dist), 1});
+        if (it->second.strideReg >= 0) {
+          emit("VLDS", {vReg(&inst), 32 + it->second.ptrReg, 32 + it->second.strideReg, static_cast<int64_t>(dist), 1});
+        } else {
+          emit("VLDI", {vReg(&inst), 32 + it->second.ptrReg, it->second.stride32, static_cast<int64_t>(dist), 1});
+        }
         return;
       }
       auto [base, imm32] = resolveMemAddr(arg(0), arg(1), 29, dist != 3 && dist != 4 && dist != 5);
@@ -4743,11 +4876,15 @@ class CFGVectorSelector {
       int v0;
       if (llvm::isa<llvm::UndefValue>(arg(5))) {
         v0 = vReg(arg(0));
-        emit("PSET", {0, 1, 2});
+        emitP0(2, 1);
         pg = 0;
       } else {
         pg = pReg(arg(5));
         v0 = vReg(arg(0));
+      }
+      if (auto it = vagMem.find(&inst); it != vagMem.end()) {
+        emit("VST", {v0, it->second.encodedSn, it->second.am, pg, static_cast<int64_t>(dist)});
+        return;
       }
       if (auto it = autoIncPtr.find(&inst); it != autoIncPtr.end()) {
         emit("VSTI", {v0, 32 + it->second.ptrReg, it->second.stride32, pg, static_cast<int64_t>(dist), 1});
@@ -5110,52 +5247,248 @@ class CFGVectorSelector {
     return std::nullopt;
   }
 
+  struct OuterLoopInfo;
+  struct InnerStage {
+    bool isGuarded = false;
+    const llvm::BasicBlock* guardPreBB = nullptr; // optional inner preheader when guarded by tripCount == 0
+    const llvm::BasicBlock* innerBB = nullptr;
+    LoopInfo innerLoop{};
+    std::shared_ptr<OuterLoopInfo> nestedMid;     // optional 2-level nested middle loop (layer 2 inside layer 0)
+    size_t nestedMidIdx = 0;
+    const llvm::BasicBlock* midBB = nullptr;      // optional empty trampoline between innerBB and postBB
+    const llvm::BasicBlock* postBB = nullptr;     // block after innerBB (intermediate body or outer latch)
+    std::unordered_map<const llvm::PHINode*, const llvm::PHINode*> guardPhiMap;
+  };
+
   struct OuterLoopInfo {
-    const llvm::BasicBlock* innerBB;
-    const llvm::BasicBlock* midBB; // optional empty trampoline between innerBB and latch
-    const llvm::BasicBlock* latch;
-    const llvm::BasicBlock* exitBB;
-    const llvm::PHINode* iv;
-    const llvm::BinaryOperator* ivNext;
-    const llvm::ICmpInst* cmp;
-    Value tripCount;
-    LoopInfo innerLoop;
-    size_t skipBlocks;
+    std::vector<InnerStage> stages;
+    const llvm::BasicBlock* latch = nullptr;
+    const llvm::BasicBlock* exitBB = nullptr;
+    const llvm::PHINode* iv = nullptr;
+    const llvm::BinaryOperator* ivNext = nullptr;
+    const llvm::ICmpInst* cmp = nullptr;
+    Value tripCount = nullptr;
+    size_t skipBlocks = 0;
+    bool hasMidLoop = false;
   };
 
   std::optional<OuterLoopInfo> matchOuterLoop(const llvm::BasicBlock* header,
-                                              size_t bi) const {
+                                              size_t bi, int maxDepth = 2) const {
     if (!options.nestedLoops || bi + 2 >= rpo.size()) return std::nullopt;
-    const auto* innerBB = rpo[bi + 1];
-    auto* hBr = llvm::dyn_cast<llvm::BranchInst>(header->getTerminator());
-    if (!hBr || hBr->isConditional() || hBr->getSuccessor(0) != innerBB)
-      return std::nullopt;
-    auto innerLoop = matchSimpleLoop(innerBB);
-    if (!innerLoop) return std::nullopt;
-    for (const auto* p : llvm::predecessors(innerBB))
-      if (p != innerBB && p != header) return std::nullopt;
 
-    const llvm::BasicBlock* midBB = nullptr;
-    const llvm::BasicBlock* latch = innerLoop->exitBB;
-    size_t skipBlocks = 2;
-    if (latch != rpo[bi + 2]) return std::nullopt;
-    // Allow an empty unconditional trampoline block between innerBB and latch.
-    if (&latch->front() == latch->getTerminator()) {
-      auto* mBr = llvm::dyn_cast<llvm::BranchInst>(latch->getTerminator());
-      if (mBr && !mBr->isConditional() && bi + 3 < rpo.size() &&
-          mBr->getSuccessor(0) == rpo[bi + 3]) {
-        unsigned midPreds = 0;
-        for (const auto* p : llvm::predecessors(latch)) {
-          if (p != innerBB) { midPreds = 99; break; }
-          ++midPreds;
+    std::vector<InnerStage> stages;
+    std::unordered_set<const llvm::BasicBlock*> loopBlocks;
+    loopBlocks.insert(header);
+    size_t curIdx = bi;
+    const llvm::BasicBlock* curBB = header;
+
+    // Match 1 or more sequential inner loops:
+    //   curBB -> [optional zero-trip guardPreBB] -> innerBB -> [optional empty midBB] -> postBB
+    // where innerBB may be a single-block loop or (when maxDepth >= 2) a 2-level nested loop,
+    // and the final postBB is the outer loop latch.
+    while (stages.size() < 4) {
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(curBB->getTerminator());
+      if (!br) return std::nullopt;
+      InnerStage st;
+      if (!br->isConditional()) {
+        if (curIdx + 2 >= rpo.size()) return std::nullopt;
+        const auto* innerBB = rpo[curIdx + 1];
+        if (br->getSuccessor(0) != innerBB) return std::nullopt;
+        if (auto innerLoop = matchSimpleLoop(innerBB)) {
+          for (const auto* p : llvm::predecessors(innerBB))
+            if (p != innerBB && p != curBB) return std::nullopt;
+          st.innerBB = innerBB;
+          st.innerLoop = *innerLoop;
+          loopBlocks.insert(innerBB);
+          curIdx += 1;
+        } else if (maxDepth >= 2) {
+          auto mid = matchOuterLoop(innerBB, curIdx + 1, maxDepth - 1);
+          if (!mid) return std::nullopt;
+          for (const auto* p : llvm::predecessors(innerBB))
+            if (p != mid->latch && p != curBB) return std::nullopt;
+          for (size_t k = curIdx + 1; k <= curIdx + 1 + mid->skipBlocks; ++k)
+            loopBlocks.insert(rpo[k]);
+          st.innerBB = innerBB;
+          st.nestedMidIdx = curIdx + 1;
+          curIdx += 1 + mid->skipBlocks;
+          st.nestedMid = std::make_shared<OuterLoopInfo>(std::move(*mid));
+        } else {
+          return std::nullopt;
         }
-        if (midPreds == 1) {
-          midBB = latch;
-          latch = rpo[bi + 3];
-          skipBlocks = 3;
+      } else {
+        // Support loop-invariant zero-trip guard (either direct curBB -> innerBB / postBB,
+        // or via an empty/pure guardPreBB: curBB -> guardPreBB -> innerBB).
+        // On dav-c310, VLOOPV2 with tripCount == 0 executes 0 iterations, so
+        // the guard branch can be elided when postBB's PHIs match innerBB's PHIs.
+        const auto* tBB = br->getSuccessor(0);
+        const auto* fBB = br->getSuccessor(1);
+        auto matchGuardedInner = [&](const llvm::BasicBlock* guardPre,
+                                     const llvm::BasicBlock* innerBB,
+                                     const llvm::BasicBlock* expectedPost,
+                                     bool skipOnTrue) -> bool {
+          if (guardPre) {
+            unsigned gpPreds = 0;
+            for (const auto* p : llvm::predecessors(guardPre)) {
+              if (p != curBB) return false;
+              ++gpPreds;
+            }
+            if (gpPreds != 1 || !guardPre->phis().empty()) return false;
+            auto* gpBr = llvm::dyn_cast<llvm::BranchInst>(guardPre->getTerminator());
+            if (!gpBr || gpBr->isConditional() || gpBr->getSuccessor(0) != innerBB)
+              return false;
+          }
+          const llvm::BasicBlock* innerPred = guardPre ? guardPre : curBB;
+          auto innerLoop = matchSimpleLoop(innerBB);
+          if (!innerLoop || innerLoop->exitBB != expectedPost) return false;
+          for (const auto* p : llvm::predecessors(innerBB))
+            if (p != innerBB && p != innerPred) return false;
+
+          auto* gCmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+          if (!gCmp) return false;
+          if (loopBlocks.count(gCmp->getParent()) || gCmp->getParent() == guardPre ||
+              gCmp->getParent() == innerBB || gCmp->getParent() == expectedPost)
+            return false;
+          Value lhs = gCmp->getOperand(0), rhs = gCmp->getOperand(1);
+          auto pred = gCmp->getPredicate();
+          if (rhs == innerLoop->tripCount) {
+            std::swap(lhs, rhs);
+            pred = llvm::ICmpInst::getSwappedPredicate(pred);
+          }
+          if (lhs != innerLoop->tripCount) return false;
+          auto* zeroC = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+          if (!zeroC || !zeroC->isZero()) return false;
+          bool validGuard =
+              (skipOnTrue && pred == llvm::CmpInst::ICMP_EQ) ||
+              (!skipOnTrue && (pred == llvm::CmpInst::ICMP_NE ||
+                               pred == llvm::CmpInst::ICMP_UGT ||
+                               pred == llvm::CmpInst::ICMP_SGT));
+          if (!validGuard) return false;
+
+          unsigned postPreds = 0;
+          bool hasCurPred = false, hasInnerPred = false;
+          for (const auto* p : llvm::predecessors(expectedPost)) {
+            ++postPreds;
+            if (p == curBB) hasCurPred = true;
+            else if (p == innerBB) hasInnerPred = true;
+            else return false;
+          }
+          if (postPreds != 2 || !hasCurPred || !hasInnerPred) return false;
+
+          st.guardPhiMap.clear();
+          for (const auto& pphi : expectedPost->phis()) {
+            int cIdx = pphi.getBasicBlockIndex(curBB);
+            int iIdx = pphi.getBasicBlockIndex(innerBB);
+            if (cIdx < 0 || iIdx < 0) return false;
+            Value initV = canon(pphi.getIncomingValue(cIdx));
+            Value finalV = canon(pphi.getIncomingValue(iIdx));
+            if (initV == finalV) continue;
+            const llvm::PHINode* matchInnerPhi = nullptr;
+            for (const auto& iphi : innerBB->phis()) {
+              if (&iphi == innerLoop->iv) continue;
+              int gpIdx = iphi.getBasicBlockIndex(innerPred);
+              int bkIdx = iphi.getBasicBlockIndex(innerBB);
+              if (gpIdx < 0 || bkIdx < 0) continue;
+              if (canon(iphi.getIncomingValue(gpIdx)) == initV &&
+                  canon(iphi.getIncomingValue(bkIdx)) == finalV) {
+                matchInnerPhi = &iphi;
+                break;
+              }
+            }
+            if (!matchInnerPhi) return false;
+            st.guardPhiMap[&pphi] = matchInnerPhi;
+          }
+          st.isGuarded = true;
+          st.guardPreBB = guardPre;
+          st.innerBB = innerBB;
+          st.innerLoop = *innerLoop;
+          return true;
+        };
+
+        bool matchedGuard = false;
+        if (curIdx + 2 < rpo.size()) {
+          const auto* innerBB = rpo[curIdx + 1];
+          const auto* expectedPost = rpo[curIdx + 2];
+          if ((tBB == expectedPost && fBB == innerBB &&
+               matchGuardedInner(nullptr, innerBB, expectedPost, true)) ||
+              (fBB == expectedPost && tBB == innerBB &&
+               matchGuardedInner(nullptr, innerBB, expectedPost, false))) {
+            loopBlocks.insert(innerBB);
+            curIdx += 1;
+            matchedGuard = true;
+          }
+        }
+        if (!matchedGuard && curIdx + 3 < rpo.size()) {
+          const auto* guardPre = rpo[curIdx + 1];
+          const auto* innerBB = rpo[curIdx + 2];
+          const auto* expectedPost = rpo[curIdx + 3];
+          if ((tBB == expectedPost && fBB == guardPre &&
+               matchGuardedInner(guardPre, innerBB, expectedPost, true)) ||
+              (fBB == expectedPost && tBB == guardPre &&
+               matchGuardedInner(guardPre, innerBB, expectedPost, false))) {
+            loopBlocks.insert(guardPre);
+            loopBlocks.insert(innerBB);
+            curIdx += 2;
+            matchedGuard = true;
+          }
+        }
+        if (!matchedGuard) return std::nullopt;
+      }
+
+      const llvm::BasicBlock* postBB = st.nestedMid ? st.nestedMid->exitBB : st.innerLoop.exitBB;
+      if (curIdx + 1 >= rpo.size() || postBB != rpo[curIdx + 1]) return std::nullopt;
+      curIdx += 1;
+
+      // Allow an empty unconditional trampoline block between innerBB and postBB (unguarded only).
+      if (!st.isGuarded && !st.nestedMid && &postBB->front() == postBB->getTerminator()) {
+        auto* mBr = llvm::dyn_cast<llvm::BranchInst>(postBB->getTerminator());
+        if (mBr && !mBr->isConditional() && curIdx + 1 < rpo.size() &&
+            mBr->getSuccessor(0) == rpo[curIdx + 1]) {
+          unsigned midPreds = 0;
+          for (const auto* p : llvm::predecessors(postBB)) {
+            if (p != st.innerBB) { midPreds = 99; break; }
+            ++midPreds;
+          }
+          if (midPreds == 1) {
+            st.midBB = postBB;
+            loopBlocks.insert(postBB);
+            postBB = rpo[curIdx + 1];
+            curIdx += 1;
+          }
         }
       }
+
+      if (!st.isGuarded) {
+        const llvm::BasicBlock* expectedPostPred =
+            st.nestedMid ? st.nestedMid->latch : (st.midBB ? st.midBB : st.innerBB);
+        unsigned postPreds = 0;
+        for (const auto* p : llvm::predecessors(postBB)) {
+          if (p != expectedPostPred) return std::nullopt;
+          ++postPreds;
+        }
+        if (postPreds != 1) return std::nullopt;
+      }
+
+      st.postBB = postBB;
+      loopBlocks.insert(postBB);
+      stages.push_back(std::move(st));
+
+      // Check if postBB is the outer latch (conditional branch back to header).
+      auto* pBr = llvm::dyn_cast<llvm::BranchInst>(postBB->getTerminator());
+      if (!pBr) return std::nullopt;
+      if (pBr->isConditional()) {
+        const llvm::BasicBlock* tBB = pBr->getSuccessor(0);
+        const llvm::BasicBlock* fBB = pBr->getSuccessor(1);
+        if (tBB == header || fBB == header) {
+          break; // found outer latch!
+        }
+        // Otherwise could be a guarded next inner loop; continue chaining.
+      }
+      curBB = postBB;
     }
+
+    if (stages.empty()) return std::nullopt;
+    const llvm::BasicBlock* latch = stages.back().postBB;
+    size_t skipBlocks = curIdx - bi;
 
     const llvm::BasicBlock* pre = nullptr;
     unsigned nPred = 0;
@@ -5166,13 +5499,6 @@ class CFGVectorSelector {
       else pre = p;
     }
     if (!hasLatchPred || nPred != 2 || !pre) return std::nullopt;
-    const llvm::BasicBlock* expectedLatchPred = midBB ? midBB : innerBB;
-    unsigned latchPreds = 0;
-    for (const auto* p : llvm::predecessors(latch)) {
-      if (p != expectedLatchPred) return std::nullopt;
-      ++latchPreds;
-    }
-    if (latchPreds != 1) return std::nullopt;
 
     auto* lBr = llvm::dyn_cast<llvm::BranchInst>(latch->getTerminator());
     if (!lBr || !lBr->isConditional()) return std::nullopt;
@@ -5194,7 +5520,7 @@ class CFGVectorSelector {
     if (!eqExit) return std::nullopt;
 
     auto inLoop = [&](const llvm::BasicBlock* b) {
-      return b == header || b == innerBB || b == midBB || b == latch;
+      return loopBlocks.count(b) != 0;
     };
     auto matchIV = [&](Value lhs, Value rhs) -> std::optional<OuterLoopInfo> {
       auto* inc = llvm::dyn_cast<llvm::BinaryOperator>(lhs);
@@ -5213,7 +5539,9 @@ class CFGVectorSelector {
       if (auto* ri = llvm::dyn_cast<llvm::Instruction>(rhs); ri && inLoop(ri->getParent()))
         return std::nullopt;
       if (auto c = tryConstU32(rhs); c && *c == 0) return std::nullopt;
-      return OuterLoopInfo{innerBB, midBB, latch, exitBB, phi, inc, cmp, rhs, *innerLoop, skipBlocks};
+      bool hasMid = false;
+      for (const auto& s : stages) if (s.nestedMid) hasMid = true;
+      return OuterLoopInfo{std::move(stages), latch, exitBB, phi, inc, cmp, rhs, skipBlocks, hasMid};
     };
     if (auto oi = matchIV(cmp->getOperand(0), cmp->getOperand(1))) return oi;
     if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE) {
@@ -5365,14 +5693,15 @@ class CFGVectorSelector {
         }
         auto fullName = callee->getName();
         if (!fullName.consume_front("llvm.hivm.")) continue;
-        if (isRematVec(call) || isRematPred(call)) continue;
+        if (isRematPred(call)) continue;
         const std::string op = fullName.str();
-        if (op == "vmuls.s.x.v64f32" || op == "vmuls.s.x.v64i32" ||
+        const bool isRematV = isRematVec(call);
+        if (!isRematV && (op == "vmuls.s.x.v64f32" || op == "vmuls.s.x.v64i32" ||
             op == "vadds.s.x.v64f32" || op == "vadds.u.x.v64i32" ||
             op == "vadds.s.x.v64i32" || op == "vadds.s.x.v128i16" ||
             op == "vmaxs.s.x.v64f32" || op == "vmaxs.s.x.v64i32" ||
             op == "vmins.s.x.v64f32" || op == "vmins.s.x.v64i32" ||
-            op == "vmins.u.x.v64i32") {
+            op == "vmins.u.x.v64i32")) {
           addConst(call->getArgOperand(1));
         } else if (op == "vci.v64i32" || op == "vci.v64f32" ||
                    op == "vbr.v64f32" || op == "vbr.v64i32" ||
@@ -5381,21 +5710,21 @@ class CFGVectorSelector {
                    op == "vdups.z.v128i16" || op == "vdups.z.v128f16" ||
                    op == "vdups.z.v256i8") {
           addConst(call->getArgOperand(0));
-        } else if (op == "pge.b32" || op == "pge.b16" || op == "pge.b8") {
+        } else if (!isRematV && (op == "pge.b32" || op == "pge.b16" || op == "pge.b8")) {
           auto a0 = tryConstU32(call->getArgOperand(0)), a1 = tryConstU32(call->getArgOperand(1));
           if (!(a0 && a1 && *a0 == 0 && *a1 == 0)) {
             addConst(call->getArgOperand(0));
             addConst(call->getArgOperand(1));
           }
         } else if (fullName.starts_with("vldsx1.")) {
-          if (!autoIncPtr.count(call)) {
+          if (!autoIncPtr.count(call) && !vagMem.count(call)) {
             addConst(call->getArgOperand(0));
             if (auto offC = tryConstU32(call->getArgOperand(1));
                 offC && !((*offC % 32 == 0) && (*offC / 32 < 256)))
               constUses[*offC]++;
           }
         } else if (fullName.starts_with("vstsx1.")) {
-          if (!autoIncPtr.count(call)) {
+          if (!autoIncPtr.count(call) && !vagMem.count(call)) {
             addConst(call->getArgOperand(1));
             if (auto offC = tryConstU32(call->getArgOperand(2));
                 offC && !((*offC % 32 == 0) && (*offC / 32 < 256)))
@@ -5509,7 +5838,8 @@ class CFGVectorSelector {
 
   bool emitSimpleLoop(const llvm::BasicBlock* bb, const LoopInfo& loop,
                       bool alreadyHoistedConsts,
-                      const std::vector<int>& availFreeRegs) {
+                      const std::vector<int>& availFreeRegs,
+                      int vloopLast = 1) {
     autoIncPtr.clear();
     promotedBasePtr.clear();
     std::unordered_set<const llvm::Instruction*> skipInsts;
@@ -5603,9 +5933,14 @@ class CFGVectorSelector {
               if (isL || isS) {
                 auto distC = tryConstU32(c->getArgOperand(isL ? 2 : 3));
                 auto offC = tryConstU32(c->getArgOperand(isL ? 1 : 2));
-                if (distC && *distC != 3 && *distC != 4 && *distC != 5 && offC &&
-                    (byteStride % 32) == 0 && (byteStride / 32) <= 127)
-                  singleAutoIncCandidate = true;
+                if (distC && offC) {
+                  if (*distC != 3 && *distC != 4 && *distC != 5 &&
+                      (byteStride % 32) == 0 && (byteStride / 32) <= 127)
+                    singleAutoIncCandidate = true;
+                  else if (options.optVfCfg && isL && *distC == 3 &&
+                           byteStride > 0 && byteStride <= 65535 && regCursor >= 6)
+                    singleAutoIncCandidate = true;
+                }
               }
             }
           }
@@ -5649,10 +5984,12 @@ class CFGVectorSelector {
             continue;
         }
         std::function<bool(const llvm::Value*)> checkUsers = [&](const llvm::Value* v) -> bool {
+          bool anyNonVag = false;
           for (const auto* u : v->users()) {
             auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
             if (!ui || ui->getParent() != bb) return false;
             if (auto* c = llvm::dyn_cast<llvm::CallInst>(ui)) {
+              if (vagMem.count(c)) continue;
               if (!c->getCalledFunction()) return false;
               auto fnName = c->getCalledFunction()->getName();
               if (!fnName.consume_front("llvm.hivm.")) return false;
@@ -5661,13 +5998,15 @@ class CFGVectorSelector {
               if (!isL && !isS) return false;
               unsigned ptrIdx = isL ? 0 : 1;
               if (c->getArgOperand(ptrIdx) != v) return false;
+              anyNonVag = true;
             } else if (llvm::isa<llvm::GetElementPtrInst>(ui) && isFoldableMemGEP(ui)) {
               if (!checkUsers(ui)) return false;
+              anyNonVag = true;
             } else {
               return false;
             }
           }
-          return true;
+          return anyNonVag;
         };
         if (!checkUsers(gep)) continue;
         int ptrReg = availFreeRegs[--regCursor];
@@ -5680,23 +6019,23 @@ class CFGVectorSelector {
     }
 
     // Detect vldsx1 / vstsx1 with GEP(invariantBase, affine(iv)) where
-    // byteStride is a positive multiple of 32 fitting in VLDI/VSTI post-inc imm.
+    // byteStride is a positive multiple of 32 fitting in VLDI/VSTI post-inc imm,
+    // or a dist==3 broadcast load with arbitrary byteStride using VLDS post-inc.
+    std::unordered_map<uint64_t, int> vldsStrideRegs;
     for (const auto& inst : *bb) {
       if (regCursor == 0) break;
       auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
       if (!call || !call->getCalledFunction()) continue;
+      if (vagMem.count(call)) continue;
       auto fullName = call->getCalledFunction()->getName();
       if (!fullName.consume_front("llvm.hivm.")) continue;
       bool isLoad = fullName.starts_with("vldsx1.");
       bool isStore = fullName.starts_with("vstsx1.");
       if (!isLoad && !isStore) continue;
-      // Only promote full/packed vector loads & stores whose VLDI/VSTI
-      // post-increment immediate is scaled in 32-byte units. Single-element
-      // / broadcast dist modes (3=brc, 4=1st_b16, 5=1st_b32) use smaller
-      // hardware offset units, so dividing byteStride by 32 corrupts the
-      // post-increment stride.
       auto distC = tryConstU32(call->getArgOperand(isLoad ? 2 : 3));
-      if (!distC || *distC == 3 || *distC == 4 || *distC == 5) continue;
+      if (!distC || *distC == 4 || *distC == 5) continue;
+      bool isBrcLoad = (isLoad && *distC == 3);
+      if (*distC == 3 && (!isBrcLoad || !options.optVfCfg)) continue;
       Value ptrV = call->getArgOperand(isLoad ? 0 : 1);
       auto offC = tryConstU32(call->getArgOperand(isLoad ? 1 : 2));
       if (!offC) continue;
@@ -5757,11 +6096,28 @@ class CFGVectorSelector {
         if (!strideElems) continue;
         byteStride = (*strideElems) * elemBytes;
       }
-      if (byteStride == 0 || (byteStride % 32) != 0 || (byteStride / 32) > 127)
-        continue;
-      int ptrReg = availFreeRegs[--regCursor];
-      promoted.push_back({call, baseV, initOff, invElems, invByteScale, static_cast<int64_t>(byteStride / 32), ptrReg});
-      autoIncPtr[call] = {ptrReg, static_cast<int64_t>(byteStride / 32)};
+      if (isBrcLoad) {
+        if (byteStride == 0 || byteStride > 65535) continue;
+        int strideReg = -1;
+        auto sit = vldsStrideRegs.find(byteStride);
+        if (sit != vldsStrideRegs.end()) {
+          if (regCursor < 5) continue;
+          strideReg = sit->second;
+        } else {
+          if (regCursor < 6) continue;
+          strideReg = availFreeRegs[--regCursor];
+          vldsStrideRegs[byteStride] = strideReg;
+        }
+        int ptrReg = availFreeRegs[--regCursor];
+        promoted.push_back({call, baseV, initOff, invElems, invByteScale, 0, ptrReg});
+        autoIncPtr[call] = {ptrReg, 0, strideReg};
+      } else {
+        if (byteStride == 0 || (byteStride % 32) != 0 || (byteStride / 32) > 127)
+          continue;
+        int ptrReg = availFreeRegs[--regCursor];
+        promoted.push_back({call, baseV, initOff, invElems, invByteScale, static_cast<int64_t>(byteStride / 32), ptrReg});
+        autoIncPtr[call] = {ptrReg, static_cast<int64_t>(byteStride / 32), -1};
+      }
       if (!options.optVfCfg) {
         skipInsts.insert(gep);
       } else {
@@ -5790,6 +6146,8 @@ class CFGVectorSelector {
           auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
           if (!ui) { allSkipped = false; break; }
           if (skipInsts.count(ui)) continue;
+          if (auto* uc = llvm::dyn_cast<llvm::CallInst>(ui); uc && vagMem.count(uc))
+            continue;
           if (options.optVfCfg) {
             if (auto* uc = llvm::dyn_cast<llvm::CallInst>(ui); uc && autoIncPtr.count(uc))
               continue;
@@ -5912,7 +6270,10 @@ class CFGVectorSelector {
       }
     };
 
-    // Initialize auto-increment pointer registers before VLOOPV2.
+    // Initialize auto-increment pointer registers and VLDS byte-stride regs before VLOOPV2.
+    for (const auto& [bStride, sReg] : vldsStrideRegs) {
+      loadImm(sReg, static_cast<uint32_t>(bStride));
+    }
     for (const auto& pm : promoted) {
       initPromotedPtr(pm.ptrReg, pm.base, pm.initOff, pm.invElems, pm.invByteScale);
     }
@@ -5935,7 +6296,7 @@ class CFGVectorSelector {
     }
     int snTrip = sSrc(loop.tripCount, 28);
     size_t vloopPos = curWord();
-    emit("VLOOPV2", {snTrip, 1, 1, 1});
+    emit("VLOOPV2", {snTrip, 1, 1, vloopLast});
     size_t bodyStart = curWord();
     size_t brBefore = branchEmitCount;
     scratch29Val.reset();
@@ -5986,7 +6347,7 @@ class CFGVectorSelector {
       std::vector<uint8_t> body(code.begin() + 4 * bodyStart, code.end());
       scheduleVectorLoopBody(body);
       std::copy(body.begin(), body.end(), code.begin() + 4 * bodyStart);
-      patchWord(vloopPos, "VLOOPV2", {snTrip, static_cast<int64_t>(bodyLen), 1, 1});
+      patchWord(vloopPos, "VLOOPV2", {snTrip, static_cast<int64_t>(bodyLen), 1, vloopLast});
       return true;
     }
     return false;
@@ -6122,27 +6483,516 @@ class CFGVectorSelector {
       }
     }
 
-    for (size_t bi = 0; bi < rpo.size(); ++bi) {
-      const auto* bb = rpo[bi];
-      const llvm::BasicBlock* nextBB = (bi + 1 < rpo.size()) ? rpo[bi + 1] : nullptr;
-      bbStart[bb] = curWord();
-      bbStored.clear();
-      scratch29Val.reset();
-      scratchP7.reset();
-      scratchP0.reset();
+    std::function<bool(const llvm::BasicBlock*, const OuterLoopInfo&, size_t,
+                       int, int, const std::vector<int>&, bool, bool,
+                       const std::unordered_map<const llvm::PHINode*, const llvm::PHINode*>*)>
+        tryEmitOuterLoop =
+            [&](const llvm::BasicBlock* hdr, const OuterLoopInfo& outerInfo, size_t hdrBi,
+                int vloopLayer, int outerVloopLast, const std::vector<int>& availRegs,
+                bool allowVag, bool emitExit,
+                const std::unordered_map<const llvm::PHINode*, const llvm::PHINode*>* exitGuardPhiMap) -> bool {
+        const OuterLoopInfo* outer = &outerInfo;
+        const llvm::BasicBlock* bb = hdr;
+        size_t outerStartWord = curWord();
+        size_t outerPbSize = pbWords.size();
+        auto savedHoistedConst = hoistedConst;
+        auto savedVagMem = vagMem;
+        vagMem.clear();
 
-      if (auto outer = matchOuterLoop(bb, bi)) {
-        // Reserve up to 4 free scalar regs at the tail for inner post-increment
-        // pointers; hoist inner loop scalar constants into the remaining free
-        // regs BEFORE the outer VLOOPV2 so they execute only once!
-        size_t reserveForAutoInc = std::min<size_t>(4, loopFreeScalarRegs.size());
-        size_t hoistBudget = loopFreeScalarRegs.size() - reserveForAutoInc;
-        hoistedConst = globalHoistedConst;
+        // Collect all blocks belonging to the outer loop.
+        std::unordered_set<const llvm::BasicBlock*> outerLoopBlocks;
+        std::function<void(const llvm::BasicBlock*, const OuterLoopInfo&)> collectBlocks =
+            [&](const llvm::BasicBlock* h, const OuterLoopInfo& o) {
+              outerLoopBlocks.insert(h);
+              for (const auto& st : o.stages) {
+                if (st.guardPreBB) outerLoopBlocks.insert(st.guardPreBB);
+                if (st.nestedMid) collectBlocks(st.innerBB, *st.nestedMid);
+                else outerLoopBlocks.insert(st.innerBB);
+                if (st.midBB) outerLoopBlocks.insert(st.midBB);
+                outerLoopBlocks.insert(st.postBB);
+              }
+            };
+        collectBlocks(bb, *outer);
+
+        auto collectShadowIVs = [&](const llvm::BasicBlock* loopBB,
+                                    const llvm::BasicBlock* backBB,
+                                    const llvm::PHINode* mainIV,
+                                    const llvm::Instruction* mainNext) {
+          std::unordered_set<const llvm::PHINode*> shadows;
+          if (!options.optVfCfg) return shadows;
+          for (const auto& phi : loopBB->phis()) {
+            if (&phi == mainIV || !phi.getType()->isIntegerTy() || phi.getNumIncomingValues() != 2)
+              continue;
+            int backIdx = phi.getBasicBlockIndex(backBB);
+            if (backIdx < 0) continue;
+            auto* initC = llvm::dyn_cast<llvm::ConstantInt>(phi.getIncomingValue(1 - backIdx));
+            if (!initC || !initC->isZero()) continue;
+            auto* stepInst = llvm::dyn_cast<llvm::Instruction>(phi.getIncomingValue(backIdx));
+            if (!stepInst || !outerLoopBlocks.count(stepInst->getParent())) continue;
+            bool ok = false;
+            if ((llvm::isa<llvm::ZExtInst>(stepInst) || llvm::isa<llvm::SExtInst>(stepInst)) &&
+                stepInst->getOperand(0) == mainNext) {
+              ok = true;
+            } else if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(stepInst);
+                       add && add->getOpcode() == llvm::Instruction::Add) {
+              Value a0 = add->getOperand(0), a1 = add->getOperand(1);
+              if (a0 == &phi) {
+                if (auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(a1); c1 && c1->isOne()) ok = true;
+              } else if (a1 == &phi) {
+                if (auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(a0); c0 && c0->isOne()) ok = true;
+              }
+            }
+            if (ok) shadows.insert(&phi);
+          }
+          return shadows;
+        };
+
+        auto outerShadowIVs = collectShadowIVs(bb, outer->latch, outer->iv, outer->ivNext);
+        std::vector<std::unordered_set<const llvm::PHINode*>> innerShadowIVs(outer->stages.size());
+        for (size_t si = 0; si < outer->stages.size(); ++si) {
+          const auto& st = outer->stages[si];
+          if (!st.nestedMid)
+            innerShadowIVs[si] = collectShadowIVs(st.innerBB, st.innerBB, st.innerLoop.iv, st.innerLoop.ivNext);
+        }
+
+        // Recursive 2D affine index extractor:
+        //   idx == constElems + outerElems * outerIV + innerElems * innerIV + invScale * invElems
+        struct Index2D {
+          int64_t constElems = 0;
+          int64_t outerElems = 0;
+          int64_t innerElems = 0;
+          Value invElems = nullptr;
+          int64_t invScale = 0;
+        };
+        std::function<std::optional<Index2D>(
+            Value, const llvm::PHINode*,
+            const std::unordered_set<const llvm::PHINode*>*, int)> extract2DIndex =
+            [&](Value v, const llvm::PHINode* innerIV,
+                const std::unordered_set<const llvm::PHINode*>* inShadows,
+                int depth) -> std::optional<Index2D> {
+          if (depth > 16) return std::nullopt;
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+            if (ci->getBitWidth() > 64) return std::nullopt;
+            return Index2D{ci->getSExtValue(), 0, 0, nullptr, 0};
+          }
+          if (v == outer->iv) return Index2D{0, 1, 0, nullptr, 0};
+          if (auto* p = llvm::dyn_cast<llvm::PHINode>(v); p && outerShadowIVs.count(p))
+            return Index2D{0, 1, 0, nullptr, 0};
+          if (innerIV) {
+            if (v == innerIV) return Index2D{0, 0, 1, nullptr, 0};
+            if (auto* p = llvm::dyn_cast<llvm::PHINode>(v); p && inShadows && inShadows->count(p))
+              return Index2D{0, 0, 1, nullptr, 0};
+          }
+          auto* vi = llvm::dyn_cast<llvm::Instruction>(v);
+          if (!vi || !outerLoopBlocks.count(vi->getParent())) {
+            return Index2D{0, 0, 0, v, 1};
+          }
+          if (auto* ze = llvm::dyn_cast<llvm::ZExtInst>(vi))
+            return extract2DIndex(ze->getOperand(0), innerIV, inShadows, depth + 1);
+          if (auto* se = llvm::dyn_cast<llvm::SExtInst>(vi))
+            return extract2DIndex(se->getOperand(0), innerIV, inShadows, depth + 1);
+          if (auto* bin = llvm::dyn_cast<llvm::BinaryOperator>(vi)) {
+            auto opc = bin->getOpcode();
+            if (opc == llvm::Instruction::Shl) {
+              auto* c = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+              if (!c || c->getZExtValue() > 20) return std::nullopt;
+              auto sub = extract2DIndex(bin->getOperand(0), innerIV, inShadows, depth + 1);
+              if (!sub) return std::nullopt;
+              int64_t f = 1LL << c->getZExtValue();
+              sub->constElems *= f;
+              sub->outerElems *= f;
+              sub->innerElems *= f;
+              sub->invScale *= f;
+              return sub;
+            }
+            if (opc == llvm::Instruction::Mul) {
+              Value op0 = bin->getOperand(0), op1 = bin->getOperand(1);
+              auto* c0 = llvm::dyn_cast<llvm::ConstantInt>(op0);
+              auto* c1 = llvm::dyn_cast<llvm::ConstantInt>(op1);
+              if (c1 && std::abs(c1->getSExtValue()) <= 65536) {
+                auto sub = extract2DIndex(op0, innerIV, inShadows, depth + 1);
+                if (!sub) return std::nullopt;
+                int64_t f = c1->getSExtValue();
+                sub->constElems *= f;
+                sub->outerElems *= f;
+                sub->innerElems *= f;
+                sub->invScale *= f;
+                return sub;
+              }
+              if (c0 && std::abs(c0->getSExtValue()) <= 65536) {
+                auto sub = extract2DIndex(op1, innerIV, inShadows, depth + 1);
+                if (!sub) return std::nullopt;
+                int64_t f = c0->getSExtValue();
+                sub->constElems *= f;
+                sub->outerElems *= f;
+                sub->innerElems *= f;
+                sub->invScale *= f;
+                return sub;
+              }
+              return std::nullopt;
+            }
+            if (opc == llvm::Instruction::Add) {
+              auto a = extract2DIndex(bin->getOperand(0), innerIV, inShadows, depth + 1);
+              auto b = extract2DIndex(bin->getOperand(1), innerIV, inShadows, depth + 1);
+              if (!a || !b) return std::nullopt;
+              Index2D res;
+              res.constElems = a->constElems + b->constElems;
+              res.outerElems = a->outerElems + b->outerElems;
+              res.innerElems = a->innerElems + b->innerElems;
+              if (a->invElems && b->invElems) {
+                if (canon(a->invElems) != canon(b->invElems)) return std::nullopt;
+                res.invElems = a->invElems;
+                res.invScale = a->invScale + b->invScale;
+              } else if (a->invElems) {
+                res.invElems = a->invElems;
+                res.invScale = a->invScale;
+              } else {
+                res.invElems = b->invElems;
+                res.invScale = b->invScale;
+              }
+              if (res.invScale == 0) res.invElems = nullptr;
+              return res;
+            }
+          }
+          return std::nullopt;
+        };
+
+        struct VagCand {
+          const llvm::CallInst* call;
+          Value base;
+          uint32_t constBytes;
+          Value invElems;
+          uint64_t invByteScale;
+          uint32_t outerStride;
+          uint32_t innerStride;
+          bool isInner;
+        };
+        auto matchVagCand = [&](const llvm::CallInst* call,
+                                const llvm::PHINode* innerIV,
+                                const std::unordered_set<const llvm::PHINode*>* inShadows,
+                                bool isInner) -> std::optional<VagCand> {
+          if (!call || !call->getCalledFunction()) return std::nullopt;
+          auto fullName = call->getCalledFunction()->getName();
+          if (!fullName.consume_front("llvm.hivm.")) return std::nullopt;
+          bool isLoad = fullName.starts_with("vldsx1.");
+          bool isStore = fullName.starts_with("vstsx1.");
+          if (!isLoad && !isStore) return std::nullopt;
+          auto distC = tryConstU32(call->getArgOperand(isLoad ? 2 : 3));
+          if (!distC) return std::nullopt;
+          uint32_t effDist = (!isLoad && fusedNarrowStore.count(call)) ? 6u : *distC;
+          if (effDist == 4 || effDist == 5) return std::nullopt;
+          if (!isLoad && effDist > 15) return std::nullopt;
+          auto offC = tryConstU32(call->getArgOperand(isLoad ? 1 : 2));
+          if (!offC) return std::nullopt;
+
+          int64_t constBytes = static_cast<int64_t>(*offC);
+          int64_t outerStride = 0;
+          int64_t innerStride = 0;
+          Value invElems = nullptr;
+          int64_t invByteScale = 0;
+          Value curPtr = call->getArgOperand(isLoad ? 0 : 1);
+          for (int steps = 0; steps < 16; ++steps) {
+            auto* ci = llvm::dyn_cast<llvm::Instruction>(curPtr);
+            if (!ci || !outerLoopBlocks.count(ci->getParent())) break;
+            if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(ci)) {
+              curPtr = bc->getOperand(0);
+              continue;
+            }
+            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ci)) {
+              if (gep->getNumIndices() != 1) return std::nullopt;
+              int64_t elemBytes = static_cast<int64_t>(dl.getTypeAllocSize(gep->getSourceElementType()));
+              auto idx = extract2DIndex(gep->getOperand(1), innerIV, inShadows, 0);
+              if (!idx) return std::nullopt;
+              constBytes += idx->constElems * elemBytes;
+              outerStride += idx->outerElems * elemBytes;
+              innerStride += idx->innerElems * elemBytes;
+              if (idx->invElems) {
+                if (!invElems) {
+                  invElems = idx->invElems;
+                  invByteScale = idx->invScale * elemBytes;
+                } else if (canon(invElems) == canon(idx->invElems)) {
+                  invByteScale += idx->invScale * elemBytes;
+                } else {
+                  return std::nullopt;
+                }
+              }
+              curPtr = gep->getPointerOperand();
+              continue;
+            }
+            return std::nullopt;
+          }
+          if (auto* bi = llvm::dyn_cast<llvm::Instruction>(curPtr);
+              bi && outerLoopBlocks.count(bi->getParent()))
+            return std::nullopt;
+          if (invByteScale == 0) invElems = nullptr;
+          if (invByteScale < 0) return std::nullopt;
+          if (constBytes < 0 || constBytes > static_cast<int64_t>(UINT32_MAX)) return std::nullopt;
+          if (outerStride < 0 || outerStride > static_cast<int64_t>(UINT32_MAX)) return std::nullopt;
+          if (innerStride < 0 || innerStride > static_cast<int64_t>(UINT32_MAX)) return std::nullopt;
+          if (outerStride == 0 && innerStride == 0) return std::nullopt;
+          return VagCand{call, curPtr, static_cast<uint32_t>(constBytes),
+                         invElems, static_cast<uint64_t>(invByteScale),
+                         static_cast<uint32_t>(outerStride), static_cast<uint32_t>(innerStride),
+                         isInner};
+        };
+
+        std::vector<VagCand> vagCands;
+        if ((options.optVfVag || (options.optVfCfg && options.nestedLoops)) &&
+            allowVag && !outer->hasMidLoop) {
+        // Scan inner loops first (highest priority: eliminates per-outer-iter pointer resets).
+        for (size_t si = 0; si < outer->stages.size(); ++si) {
+          const auto& st = outer->stages[si];
+          for (const auto& inst : *st.innerBB) {
+            if (auto* c = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+              if (auto vc = matchVagCand(c, st.innerLoop.iv, &innerShadowIVs[si], true))
+                vagCands.push_back(*vc);
+            }
+          }
+        }
+        // Scan outer blocks (layer 2 only, innerStride == 0).
+        auto scanOuterBlk = [&](const llvm::BasicBlock* blk) {
+          if (!blk) return;
+          for (const auto& inst : *blk) {
+            if (auto* c = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+              if (auto vc = matchVagCand(c, nullptr, nullptr, false))
+                vagCands.push_back(*vc);
+            }
+          }
+        };
+        scanOuterBlk(bb);
+        for (const auto& st : outer->stages) {
+          scanOuterBlk(st.guardPreBB);
+          scanOuterBlk(st.postBB);
+        }
+        }
+
+        // Compute scalar register colors written anywhere inside outerLoopBlocks
+        // so we know which pre-existing scalarRA regs are safe to read directly.
+        uint32_t outerWrittenScalarMask = 0;
+        for (const auto* blk : outerLoopBlocks) {
+          for (const auto& inst : *blk) {
+            auto it = scalarRA.vregOf.find(&inst);
+            if (it != scalarRA.vregOf.end()) {
+              int c = scalarRA.color[it->second];
+              if (c >= 0 && c < 32) outerWrittenScalarMask |= (1u << c);
+            }
+          }
+        }
+
+        // Step 1: Allocate hardware AGs A0..A7 for distinct (outerStride, innerStride) pairs.
+        const size_t maxPb = 20u;
+        struct VagAgSpec {
+          uint32_t outerStride;
+          uint32_t innerStride;
+          int pbOuter;
+          int pbInner;
+          int am;
+        };
+        std::vector<VagAgSpec> vagAgs;
+        auto findOrAllocPBConst = [&](uint32_t val, std::vector<uint32_t>& extraPb) -> int {
+          if (val == 0) return 0; // S0 is hardcoded 0 in hardware
+          VFWord w(val);
+          for (size_t i = 0; i < pbWords.size(); ++i)
+            if (pbWords[i] == w) return static_cast<int>(i + 1);
+          for (size_t i = 0; i < extraPb.size(); ++i)
+            if (extraPb[i] == val) return static_cast<int>(pbWords.size() + i + 1);
+          if (pbWords.size() + extraPb.size() >= maxPb) return -1;
+          extraPb.push_back(val);
+          return static_cast<int>(pbWords.size() + extraPb.size());
+        };
+        std::vector<uint32_t> pendingPbConsts;
+        std::vector<int> candAm(vagCands.size(), -1);
+        for (size_t ci = 0; ci < vagCands.size(); ++ci) {
+          const auto& vc = vagCands[ci];
+          int found = -1;
+          for (const auto& ag : vagAgs) {
+            if (ag.outerStride == vc.outerStride && ag.innerStride == vc.innerStride) {
+              found = ag.am;
+              break;
+            }
+          }
+          if (found >= 0) {
+            candAm[ci] = found;
+            continue;
+          }
+          if (vagAgs.size() >= 8) continue;
+          size_t snap = pendingPbConsts.size();
+          int pbO = findOrAllocPBConst(vc.outerStride, pendingPbConsts);
+          int pbI = (pbO >= 0) ? findOrAllocPBConst(vc.innerStride, pendingPbConsts) : -1;
+          if (pbO < 0 || pbI < 0) {
+            pendingPbConsts.resize(snap);
+            continue;
+          }
+          int am = static_cast<int>(vagAgs.size());
+          vagAgs.push_back({vc.outerStride, vc.innerStride, pbO, pbI, am});
+          candAm[ci] = am;
+        }
+
+        // Step 2: Deduplicate base pointers and allocate encodedSn (zero-cost reuse,
+        // free scalar regs, or PB fallback for constants).
+        struct BaseKey {
+          bool isConst;
+          uint32_t constAddr;
+          Value base;
+          uint32_t constBytes;
+          Value invElems;
+          uint64_t invByteScale;
+          bool operator==(const BaseKey& o) const {
+            if (isConst != o.isConst) return false;
+            if (isConst) return constAddr == o.constAddr;
+            return base == o.base && constBytes == o.constBytes &&
+                   invElems == o.invElems && invByteScale == o.invByteScale;
+          }
+        };
+        struct VagPtrInit {
+          int ptrReg;
+          Value base;
+          uint32_t constBytes;
+          Value invElems;
+          uint64_t invByteScale;
+        };
+        std::vector<BaseKey> uniqBases;
+        std::vector<int> uniqEncodedSn;
+        std::vector<size_t> candBaseIdx(vagCands.size(), SIZE_MAX);
+        for (size_t ci = 0; ci < vagCands.size(); ++ci) {
+          if (candAm[ci] < 0) continue;
+          const auto& vc = vagCands[ci];
+          BaseKey key{};
+          if (auto baseC = tryConstU32(vc.base); baseC && !vc.invElems) {
+            key = {true, *baseC + vc.constBytes, nullptr, 0, nullptr, 0};
+          } else {
+            key = {false, 0, canon(vc.base), vc.constBytes,
+                   vc.invElems ? canon(vc.invElems) : nullptr, vc.invByteScale};
+          }
+          size_t idx = SIZE_MAX;
+          for (size_t ui = 0; ui < uniqBases.size(); ++ui) {
+            if (uniqBases[ui] == key) { idx = ui; break; }
+          }
+          if (idx == SIZE_MAX) {
+            idx = uniqBases.size();
+            uniqBases.push_back(key);
+            uniqEncodedSn.push_back(-1);
+          }
+          candBaseIdx[ci] = idx;
+        }
+
+        // First pass: zero-cost reuse for dynamic bases with constBytes==0 && !invElems.
+        for (size_t ui = 0; ui < uniqBases.size(); ++ui) {
+          const auto& bk = uniqBases[ui];
+          if (bk.isConst || bk.constBytes != 0 || bk.invElems) continue;
+          if (auto pit = argPBSlot.find(bk.base); pit != argPBSlot.end()) {
+            uniqEncodedSn[ui] = pit->second;
+          } else if (auto sit = scalarRA.vregOf.find(bk.base); sit != scalarRA.vregOf.end()) {
+            int c = scalarRA.color[sit->second];
+            if (c >= 0 && c < 28 && !((outerWrittenScalarMask >> c) & 1u))
+              uniqEncodedSn[ui] = 32 + c;
+          }
+        }
+
+        // Second pass: allocate free scalar regs for dynamic bases first, then constant bases
+        // (falling back to PB slots for constant bases if free scalar regs run out).
+        size_t vagRegCursor = availRegs.size();
+        std::vector<VagPtrInit> vagPtrInits;
+        for (int pass = 0; pass < 2; ++pass) {
+          for (size_t ui = 0; ui < uniqBases.size(); ++ui) {
+            if (uniqEncodedSn[ui] >= 0) continue;
+            const auto& bk = uniqBases[ui];
+            if ((pass == 0) == bk.isConst) continue;
+            if (vagRegCursor > 0) {
+              int ptrReg = availRegs[--vagRegCursor];
+              uniqEncodedSn[ui] = 32 + ptrReg;
+              if (bk.isConst) {
+                vagPtrInits.push_back({ptrReg, nullptr, bk.constAddr, nullptr, 0});
+              } else {
+                vagPtrInits.push_back({ptrReg, bk.base, bk.constBytes, bk.invElems, bk.invByteScale});
+              }
+            } else if (bk.isConst) {
+              int pbSlot = findOrAllocPBConst(bk.constAddr, pendingPbConsts);
+              if (pbSlot >= 0) uniqEncodedSn[ui] = pbSlot;
+            }
+          }
+        }
+
+        // Commit vagMem for all candidates that have both a valid AG and a valid encodedSn.
+        std::unordered_set<int> usedAgs;
+        for (size_t ci = 0; ci < vagCands.size(); ++ci) {
+          if (candAm[ci] < 0 || candBaseIdx[ci] == SIZE_MAX) continue;
+          int sn = uniqEncodedSn[candBaseIdx[ci]];
+          if (sn < 0) continue;
+          vagMem[vagCands[ci].call] = {sn, candAm[ci]};
+          usedAgs.insert(candAm[ci]);
+        }
+
+        // Propagate dead pure scalar address-calculation ops backwards across outerLoopBlocks.
+        std::unordered_set<const llvm::Instruction*> outerSkipInsts;
+        if (!vagMem.empty()) {
+          bool grew = true;
+          while (grew) {
+            grew = false;
+            for (const auto* blk : outerLoopBlocks) {
+              for (const auto& inst : *blk) {
+                if (outerSkipInsts.count(&inst) || llvm::isa<llvm::PHINode>(inst) || inst.isTerminator())
+                  continue;
+                if (!llvm::isa<llvm::ZExtInst>(inst) && !llvm::isa<llvm::SExtInst>(inst) &&
+                    !llvm::isa<llvm::TruncInst>(inst) && !llvm::isa<llvm::BinaryOperator>(inst) &&
+                    !llvm::isa<llvm::GetElementPtrInst>(inst) && !llvm::isa<llvm::BitCastInst>(inst))
+                  continue;
+                if (inst.use_empty()) continue;
+                bool allSkipped = true;
+                for (const auto* u : inst.users()) {
+                  auto* ui = llvm::dyn_cast<llvm::Instruction>(u);
+                  if (!ui) { allSkipped = false; break; }
+                  if (outerSkipInsts.count(ui)) continue;
+                  if (auto* uc = llvm::dyn_cast<llvm::CallInst>(ui); uc && vagMem.count(uc))
+                    continue;
+                  allSkipped = false;
+                  break;
+                }
+                if (allSkipped) { outerSkipInsts.insert(&inst); grew = true; }
+              }
+            }
+          }
+        }
+
+        // Remaining free scalar regs after VAG base pointers: reserve for any non-VAG
+        // inner post-increment pointers, hoist outer scalar constants into the rest.
+        std::vector<int> remFreeRegs(availRegs.begin(),
+                                     availRegs.begin() + vagRegCursor);
+        size_t maxInnerMem = 0;
+        for (const auto& st : outer->stages) {
+          if (st.nestedMid) {
+            for (const auto& mst : st.nestedMid->stages) {
+              size_t m = 0;
+              for (const auto& inst : *mst.innerBB) {
+                if (auto* c = llvm::dyn_cast<llvm::CallInst>(&inst); c && c->getCalledFunction()) {
+                  auto n = c->getCalledFunction()->getName();
+                  if (n.starts_with("llvm.hivm.vldsx1.") || n.starts_with("llvm.hivm.vstsx1.")) ++m;
+                }
+              }
+              if (m > 0) maxInnerMem = std::max(maxInnerMem, m + 2);
+            }
+            continue;
+          }
+          size_t m = 0;
+          for (const auto& inst : *st.innerBB) {
+            if (auto* c = llvm::dyn_cast<llvm::CallInst>(&inst); c && c->getCalledFunction()) {
+              if (vagMem.count(c)) continue;
+              auto n = c->getCalledFunction()->getName();
+              if (n.starts_with("llvm.hivm.vldsx1.") || n.starts_with("llvm.hivm.vstsx1.")) ++m;
+            }
+          }
+          if (m > 0) maxInnerMem = std::max(maxInnerMem, m + 2);
+        }
+        size_t reserveForAutoInc = std::min<size_t>(maxInnerMem, remFreeRegs.size());
+        size_t hoistBudget = remFreeRegs.size() - reserveForAutoInc;
+        hoistedConst = savedHoistedConst;
         size_t nOuterHoist = 0;
-        if (hoistBudget > 0) {
+        if (hoistBudget > 0 && !outer->hasMidLoop) {
           std::unordered_map<uint32_t, unsigned> constUses;
-          std::unordered_set<const llvm::Instruction*> emptySkip;
-          collectLoopHoistConsts(outer->innerBB, outer->innerLoop, emptySkip, false, false, constUses);
+          for (const auto& st : outer->stages) {
+            if (!st.nestedMid)
+              collectLoopHoistConsts(st.innerBB, st.innerLoop, outerSkipInsts, false, false, constUses);
+          }
           std::vector<std::pair<uint32_t, unsigned>> cands;
           for (const auto& kv : constUses) {
             if (!hoistedConst.count(kv.first)) cands.push_back(kv);
@@ -6159,57 +7009,80 @@ class CFGVectorSelector {
           });
           nOuterHoist = std::min(cands.size(), hoistBudget);
           for (size_t hi = 0; hi < nOuterHoist; ++hi) {
-            int sd = loopFreeScalarRegs[hi];
+            int sd = remFreeRegs[hi];
             loadImm(sd, cands[hi].first);
             hoistedConst[cands[hi].first] = sd;
           }
         }
         std::vector<int> innerFreeRegs;
-        for (size_t ri = nOuterHoist; ri < loopFreeScalarRegs.size(); ++ri)
-          innerFreeRegs.push_back(loopFreeScalarRegs[ri]);
+        for (size_t ri = nOuterHoist; ri < remFreeRegs.size(); ++ri)
+          innerFreeRegs.push_back(remFreeRegs[ri]);
+
+        // Identify dead outer shadow IVs (all users except their own step inst are skipped).
+        std::unordered_set<const llvm::PHINode*> deadOuterShadows;
+        if (!outerShadowIVs.empty()) {
+          for (const auto* siv : outerShadowIVs) {
+            int backIdx = siv->getBasicBlockIndex(outer->latch);
+            if (backIdx < 0) continue;
+            auto* stepInst = llvm::dyn_cast<llvm::Instruction>(siv->getIncomingValue(backIdx));
+            if (!stepInst) continue;
+            bool used = false;
+            for (const auto* u : siv->users()) {
+              if (u == stepInst) continue;
+              if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+              used = true;
+              break;
+            }
+            if (!used) {
+              for (const auto* u : stepInst->users()) {
+                if (u == siv) continue;
+                if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+                used = true;
+                break;
+              }
+            }
+            if (!used) {
+              deadOuterShadows.insert(siv);
+              outerSkipInsts.insert(stepInst);
+            }
+          }
+        }
 
         bool outerIvUsed = false;
-        for (const auto* u : outer->iv->users())
-          if (u != outer->ivNext) { outerIvUsed = true; break; }
-        bool outerIvNextUsed = false;
-        for (const auto* u : outer->ivNext->users())
-          if (u != outer->iv && u != outer->cmp) { outerIvNextUsed = true; break; }
-
-        if (!hasVloopExitClobber(bb, outer->latch, outer->exitBB)) {
-        int snOuterTrip = sSrc(outer->tripCount, 28);
-        size_t outerVloopPos = curWord();
-        emit("VLOOPV2", {snOuterTrip, 1, 2, 1});
-        size_t outerBodyStart = curWord();
-        size_t outerBrBefore = branchEmitCount;
-
-        // Emit outer header instructions.
-        for (const auto& inst : *bb) {
-          if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
-          if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
-          else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
-          else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
-          else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) lowerVectorSelect(*sel);
-          else if (llvm::isa<llvm::BitCastInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
-                   llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::PtrToIntInst>(inst) ||
-                   llvm::isa<llvm::IntToPtrInst>(inst) || llvm::isa<llvm::GetElementPtrInst>(inst))
-            continue;
-          else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
+        for (const auto* u : outer->iv->users()) {
+          if (u == outer->ivNext) continue;
+          if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+          outerIvUsed = true; break;
         }
-        emitEdgeCopies(bb, outer->innerBB);
+        bool outerIvNextUsed = false;
+        for (const auto* u : outer->ivNext->users()) {
+          if (u == outer->iv || u == outer->cmp) continue;
+          if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+          outerIvNextUsed = true; break;
+        }
+        const llvm::PHINode* skipOuterIv = (!outerIvUsed && !outerIvNextUsed) ? outer->iv : nullptr;
+        const auto* deadOuterSet = deadOuterShadows.empty() ? nullptr : &deadOuterShadows;
 
-        // Emit inner VLOOPV2 loop (level 1).
-        bool innerOk = emitSimpleLoop(outer->innerBB, outer->innerLoop, true, innerFreeRegs);
-        if (innerOk) {
-          if (outer->midBB) {
-            emitEdgeCopies(outer->innerBB, outer->midBB);
-            emitEdgeCopies(outer->midBB, outer->latch);
-          } else {
-            emitEdgeCopies(outer->innerBB, outer->latch);
+        auto isInnerIvDead = [&](const InnerStage& st) -> bool {
+          for (const auto* u : st.innerLoop.iv->users()) {
+            if (u == st.innerLoop.ivNext) continue;
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+            return false;
           }
-          for (const auto& inst : *outer->latch) {
+          for (const auto* u : st.innerLoop.ivNext->users()) {
+            if (u == st.innerLoop.iv || u == st.innerLoop.cmp) continue;
+            if (auto* ui = llvm::dyn_cast<llvm::Instruction>(u); ui && outerSkipInsts.count(ui)) continue;
+            return false;
+          }
+          return true;
+        };
+
+        auto emitBlockBody = [&](const llvm::BasicBlock* blk, bool isLatch) {
+          for (const auto& inst : *blk) {
             if (llvm::isa<llvm::PHINode>(inst) || inst.isTerminator()) continue;
-            if (&inst == outer->cmp) continue;
-            if (&inst == outer->ivNext && !outerIvUsed && !outerIvNextUsed) continue;
+            if (outerSkipInsts.count(&inst)) continue;
+            if (isLatch && &inst == outer->cmp) continue;
+            if (isLatch && &inst == outer->ivNext && !outerIvUsed && !outerIvNextUsed) continue;
             if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) lowerCall(*call);
             else if (classifyDef(inst) == Bank::Scalar) lowerScalarInst(inst);
             else if (isVecPromotedScalarFP(&inst)) lowerScalarFP(inst);
@@ -6220,21 +7093,144 @@ class CFGVectorSelector {
               continue;
             else check(false, "CFG VF: unsupported instruction " + std::string(inst.getOpcodeName()));
           }
-          emitEdgeCopies(outer->latch, bb);
+        };
+
+        if (!hasVloopExitClobber(bb, outer->latch, outer->exitBB, skipOuterIv, deadOuterSet)) {
+        // Commit pending PB constants and emit VAG + base pointer setup ONCE before outer VLOOPV2.
+        if (!vagMem.empty()) {
+          for (uint32_t v : pendingPbConsts) pbWords.push_back(v);
+          for (const auto& ag : vagAgs) {
+            if (!usedAgs.count(ag.am)) continue;
+            emit("VAG", {ag.pbOuter, ag.pbInner, 0, 0, ag.am});
+          }
+          for (const auto& pi : vagPtrInits) {
+            if (!pi.base) {
+              loadImm(pi.ptrReg, pi.constBytes);
+            } else {
+              int baseSN = sSrc(pi.base, 28);
+              if (pi.constBytes == 0) {
+                if (baseSN != 64 + 2 * pi.ptrReg) emit("SMOV", {pi.ptrReg, baseSN, 1});
+              } else if (pi.constBytes < 256) {
+                emit("SADDI_B32", {pi.ptrReg, baseSN, static_cast<int64_t>(pi.constBytes)});
+              } else {
+                loadImm(29, pi.constBytes);
+                emit("SADD_B32", {pi.ptrReg, baseSN, 64 + 2 * 29});
+              }
+              if (pi.invElems && pi.invByteScale > 0) {
+                int invSN = sSrc(pi.invElems, 28);
+                int termSN = invSN;
+                if (pi.invByteScale != 1) {
+                  if ((pi.invByteScale & (pi.invByteScale - 1)) == 0) {
+                    emit("SSHLI_B32", {29, invSN, static_cast<int64_t>(__builtin_ctzll(pi.invByteScale))});
+                    termSN = 64 + 2 * 29;
+                  } else if (pi.invByteScale < 256) {
+                    emit("SMULI_B32", {29, invSN, static_cast<int64_t>(pi.invByteScale)});
+                    termSN = 64 + 2 * 29;
+                  } else {
+                    loadImm(30, static_cast<uint32_t>(pi.invByteScale));
+                    emit("SMUL_B32", {29, invSN, 64 + 2 * 30});
+                    termSN = 64 + 2 * 29;
+                  }
+                }
+                emit("SADD_B32", {pi.ptrReg, 64 + 2 * pi.ptrReg, termSN});
+              }
+            }
+          }
+          scratch29Val.reset();
+        }
+        int snOuterTrip = sSrc(outer->tripCount, 28);
+        size_t outerVloopPos = curWord();
+        emit("VLOOPV2", {snOuterTrip, 1, vloopLayer, outerVloopLast});
+        size_t outerBodyStart = curWord();
+        size_t outerBrBefore = branchEmitCount;
+
+        // Emit outer header instructions.
+        emitBlockBody(bb, false);
+
+        bool allInnerOk = true;
+        const llvm::BasicBlock* prevBB = bb;
+        for (size_t si = 0; si < outer->stages.size(); ++si) {
+          const auto& st = outer->stages[si];
+          int vloopLast = (si + 1 == outer->stages.size()) ? 1 : 0;
+          if (st.nestedMid) {
+            emitEdgeCopies(prevBB, st.innerBB);
+            if (!tryEmitOuterLoop(st.innerBB, *st.nestedMid, st.nestedMidIdx,
+                                  /*vloopLayer=*/2, /*outerVloopLast=*/vloopLast,
+                                  innerFreeRegs, /*allowVag=*/false, /*emitExit=*/false,
+                                  nullptr)) {
+              allInnerOk = false;
+              break;
+            }
+            emitEdgeCopies(st.nestedMid->latch, st.postBB);
+          } else {
+            const llvm::PHINode* skipInnerIv = isInnerIvDead(st) ? st.innerLoop.iv : nullptr;
+            if (st.guardPreBB) {
+              emitBlockBody(st.guardPreBB, false);
+              emitEdgeCopies(st.guardPreBB, st.innerBB, skipInnerIv);
+            } else {
+              emitEdgeCopies(prevBB, st.innerBB, skipInnerIv);
+            }
+            if (!emitSimpleLoop(st.innerBB, st.innerLoop, true, innerFreeRegs, vloopLast)) {
+              allInnerOk = false;
+              break;
+            }
+            if (st.midBB) {
+              emitEdgeCopies(st.innerBB, st.midBB);
+              emitEdgeCopies(st.midBB, st.postBB);
+            } else if (st.isGuarded && !st.guardPhiMap.empty()) {
+              emitEdgeCopies(st.innerBB, st.postBB, nullptr, nullptr, &st.guardPhiMap);
+            } else {
+              emitEdgeCopies(st.innerBB, st.postBB);
+            }
+          }
+          bool isLatch = (si + 1 == outer->stages.size());
+          emitBlockBody(st.postBB, isLatch);
+          prevBB = st.postBB;
+        }
+        if (allInnerOk) {
+          emitEdgeCopies(outer->latch, bb, skipOuterIv, deadOuterSet);
           size_t outerBodyLen = curWord() - outerBodyStart;
-          hoistedConst = globalHoistedConst;
+          hoistedConst = savedHoistedConst;
+          vagMem = savedVagMem;
           if (branchEmitCount == outerBrBefore && outerBodyLen >= 1 && outerBodyLen <= 8191) {
-            patchWord(outerVloopPos, "VLOOPV2", {snOuterTrip, static_cast<int64_t>(outerBodyLen), 2, 1});
-            emitEdgeCopies(outer->latch, outer->exitBB);
-            const llvm::BasicBlock* afterLatch = (bi + outer->skipBlocks + 1 < rpo.size()) ? rpo[bi + outer->skipBlocks + 1] : nullptr;
-            if (outer->exitBB != afterLatch) emitJumpTo(outer->exitBB);
-            bi += outer->skipBlocks;
-            continue;
+            patchWord(outerVloopPos, "VLOOPV2",
+                      {snOuterTrip, static_cast<int64_t>(outerBodyLen), vloopLayer, outerVloopLast});
+            if (emitExit) {
+              if (exitGuardPhiMap && !exitGuardPhiMap->empty())
+                emitEdgeCopies(outer->latch, outer->exitBB, nullptr, nullptr, exitGuardPhiMap);
+              else
+                emitEdgeCopies(outer->latch, outer->exitBB);
+              const llvm::BasicBlock* afterLatch =
+                  (hdrBi + outer->skipBlocks + 1 < rpo.size()) ? rpo[hdrBi + outer->skipBlocks + 1] : nullptr;
+              if (outer->exitBB != afterLatch) emitJumpTo(outer->exitBB);
+            }
+            return true;
           }
         }
         }
-        hoistedConst = globalHoistedConst;
-        code.resize(bbStart[bb] * 4);
+        hoistedConst = savedHoistedConst;
+        vagMem = savedVagMem;
+        pbWords.resize(outerPbSize);
+        code.resize(outerStartWord * 4);
+        return false;
+    };
+
+    for (size_t bi = 0; bi < rpo.size(); ++bi) {
+      const auto* bb = rpo[bi];
+      const llvm::BasicBlock* nextBB = (bi + 1 < rpo.size()) ? rpo[bi + 1] : nullptr;
+      bbStart[bb] = curWord();
+      bbStored.clear();
+      scratch29Val.reset();
+      scratchP7.reset();
+      scratchP0.reset();
+
+      if (auto outer = matchOuterLoop(bb, bi)) {
+        int layer = outer->hasMidLoop ? 0 : 2;
+        if (tryEmitOuterLoop(bb, *outer, bi, layer, 1, loopFreeScalarRegs,
+                             !outer->hasMidLoop, true, nullptr)) {
+          bi += outer->skipBlocks;
+          continue;
+        }
       }
 
       auto loop = matchSimpleLoop(bb);
@@ -6286,6 +7282,123 @@ class CFGVectorSelector {
             emitEdgeCopies(bb, succ);
             if (succ != nextBB) emitJumpTo(succ);
           } else {
+            // Elide top-level zero-trip guard around a hardware VLOOPV2 outer loop
+            // when the preheader has no memory/sync side effects and exitBB's PHIs
+            // match the outer loop header's PHIs.
+            bool elidedTopGuard = false;
+            if (options.nestedLoops && options.optVfCfg && bi + 3 < rpo.size()) {
+              const auto* preBB = rpo[bi + 1];
+              const auto* loopHdr = rpo[bi + 2];
+              bool skipOnTrue = false;
+              const llvm::BasicBlock* exitBB = nullptr;
+              if (fBB == preBB) { skipOnTrue = true; exitBB = tBB; }
+              else if (tBB == preBB) { skipOnTrue = false; exitBB = fBB; }
+              if (exitBB && preBB->getSinglePredecessor() == bb && preBB->phis().empty()) {
+                auto* preBr = llvm::dyn_cast<llvm::BranchInst>(preBB->getTerminator());
+                bool prePure = (preBr && !preBr->isConditional() && preBr->getSuccessor(0) == loopHdr);
+                if (prePure) {
+                  for (const auto& pi : *preBB) {
+                    if (pi.isTerminator()) continue;
+                    if (pi.mayReadOrWriteMemory()) { prePure = false; break; }
+                    if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&pi); ci && ci->getCalledFunction()) {
+                      auto nm = ci->getCalledFunction()->getName();
+                      if (nm.contains("vld") || nm.contains("vst") || nm.contains("vgather") ||
+                          nm.contains("bar") || nm.contains("BAR") || nm.contains("FLAG")) {
+                        prePure = false; break;
+                      }
+                    }
+                  }
+                }
+                if (prePure) {
+                  if (auto outer = matchOuterLoop(loopHdr, bi + 2);
+                      outer && outer->exitBB == exitBB) {
+                    auto* gCmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+                    bool validGuard = false;
+                    if (gCmp) {
+                      Value lhs = gCmp->getOperand(0), rhs = gCmp->getOperand(1);
+                      auto pred = gCmp->getPredicate();
+                      if (rhs == outer->tripCount) {
+                        std::swap(lhs, rhs);
+                        pred = llvm::ICmpInst::getSwappedPredicate(pred);
+                      }
+                      auto* zeroC = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+                      if (lhs == outer->tripCount && zeroC && zeroC->isZero()) {
+                        validGuard =
+                            (skipOnTrue && pred == llvm::CmpInst::ICMP_EQ) ||
+                            (!skipOnTrue && (pred == llvm::CmpInst::ICMP_NE ||
+                                             pred == llvm::CmpInst::ICMP_UGT ||
+                                             pred == llvm::CmpInst::ICMP_SGT));
+                      }
+                    }
+                    if (validGuard) {
+                      unsigned exPreds = 0;
+                      bool hasCur = false, hasLatch = false;
+                      for (const auto* p : llvm::predecessors(exitBB)) {
+                        ++exPreds;
+                        if (p == bb) hasCur = true;
+                        else if (p == outer->latch) hasLatch = true;
+                      }
+                      std::unordered_map<const llvm::PHINode*, const llvm::PHINode*> topPhiMap;
+                      bool phisOk = (exPreds == 2 && hasCur && hasLatch);
+                      if (phisOk) {
+                        for (const auto& ephi : exitBB->phis()) {
+                          int cIdx = ephi.getBasicBlockIndex(bb);
+                          int lIdx = ephi.getBasicBlockIndex(outer->latch);
+                          if (cIdx < 0 || lIdx < 0) { phisOk = false; break; }
+                          Value initV = canon(ephi.getIncomingValue(cIdx));
+                          Value finalV = canon(ephi.getIncomingValue(lIdx));
+                          if (initV == finalV) continue;
+                          const llvm::PHINode* matchHdrPhi = nullptr;
+                          for (const auto& hphi : loopHdr->phis()) {
+                            if (&hphi == outer->iv) continue;
+                            int pIdx = hphi.getBasicBlockIndex(preBB);
+                            int bIdx = hphi.getBasicBlockIndex(outer->latch);
+                            if (pIdx < 0 || bIdx < 0) continue;
+                            if (canon(hphi.getIncomingValue(pIdx)) == initV &&
+                                canon(hphi.getIncomingValue(bIdx)) == finalV) {
+                              matchHdrPhi = &hphi;
+                              break;
+                            }
+                          }
+                          if (!matchHdrPhi) { phisOk = false; break; }
+                          topPhiMap[&ephi] = matchHdrPhi;
+                        }
+                      }
+                      if (phisOk) {
+                        size_t snapWord = curWord();
+                        size_t snapPb = pbWords.size();
+                        bbStart[preBB] = curWord();
+                        for (const auto& pi : *preBB) {
+                          if (llvm::isa<llvm::PHINode>(pi) || pi.isTerminator()) continue;
+                          if (auto* call = llvm::dyn_cast<llvm::CallInst>(&pi)) lowerCall(*call);
+                          else if (classifyDef(pi) == Bank::Scalar) lowerScalarInst(pi);
+                          else if (isVecPromotedScalarFP(&pi)) lowerScalarFP(pi);
+                          else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&pi)) lowerVectorSelect(*sel);
+                          else if (llvm::isa<llvm::BitCastInst>(pi) || llvm::isa<llvm::ZExtInst>(pi) ||
+                                   llvm::isa<llvm::TruncInst>(pi) || llvm::isa<llvm::PtrToIntInst>(pi) ||
+                                   llvm::isa<llvm::IntToPtrInst>(pi) || llvm::isa<llvm::GetElementPtrInst>(pi))
+                            continue;
+                          else check(false, "CFG VF: unsupported preheader instruction");
+                        }
+                        emitEdgeCopies(preBB, loopHdr);
+                        bbStart[loopHdr] = curWord();
+                        int layer = outer->hasMidLoop ? 0 : 2;
+                        if (tryEmitOuterLoop(loopHdr, *outer, bi + 2, layer, 1,
+                                             loopFreeScalarRegs, !outer->hasMidLoop,
+                                             true, &topPhiMap)) {
+                          bi += 2 + outer->skipBlocks;
+                          elidedTopGuard = true;
+                        } else {
+                          pbWords.resize(snapPb);
+                          code.resize(snapWord * 4);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (elidedTopGuard) continue;
             int sn = sSrc(br->getCondition(), 28);
             int edgeIdx = -1;
             if (needsEdgeCopies(bb, tBB)) {
@@ -6630,6 +7743,14 @@ public:
       rematScalarConstOff = true;
       check(allocateBank(Bank::Scalar, scalarRA), "CFG VF: scalar register exhaustion");
     }
+    uint32_t usedVecMask = 0;
+    for (int c : vecRA.color)
+      if (c >= 0 && c < 32) usedVecMask |= (1u << c);
+    for (const auto& kv : scalarFPScratchReg)
+      if (kv.second >= 0 && kv.second < 32) usedVecMask |= (1u << kv.second);
+    freeVecRegs.clear();
+    for (int r = 0; r < vecRA.maxRegs; ++r)
+      if (!((usedVecMask >> r) & 1u)) freeVecRegs.push_back(r);
     uint32_t usedScalarMask = 0;
     for (int c : scalarRA.color)
       if (c >= 0 && c < 28) usedScalarMask |= (1u << c);
@@ -6637,7 +7758,10 @@ public:
     for (int r = 0; r < 28; ++r)
       if (!((usedScalarMask >> r) & 1u)) freeScalarRegs.push_back(r);
 
+    // Save base PB size in case emitAll(false) fails and retries emitAll(true).
+    size_t basePbSize = pbWords.size();
     if (!emitAll(false)) {
+      pbWords.resize(basePbSize);
       check(emitAll(true), "CFG VF: failed to layout branches");
     }
     cleanupVFCode(code);
@@ -6792,14 +7916,10 @@ static VfScalarEffect analyzeVfScalarOp(const Decoded& op) {
     return e;
   }
 
-  // Vector instructions reading/writing scalar regs
-  if (s == "VAG" && a.size() >= 4) {
-    addSD(e.sWrite, a[0]);
-    addSD(e.sRead, a[1]);
-    addSD(e.sRead, a[2]);
-    addSD(e.sRead, a[3]);
-    return e;
-  }
+  // Vector instructions reading/writing scalar regs.
+  // Note: VAG reads PB slots S0..S62 (0..31) and writes hardware AG reg A0..A7,
+  // never touching S64..S95.
+  if (s == "VAG") return e;
   if ((s == "VBR" || starts("VCI_") || s == "VDUPS" || starts("VDUPS_")) && a.size() >= 2) {
     addSN(e.sRead, a[1]);
     return e;
@@ -6933,7 +8053,7 @@ static bool rewriteVfScalarRead(Decoded& op, int fromReg, int toReg) {
   if (s == "PLD" || s == "PST" || starts("PSTU_")) { rwBase(1); return changed; }
   if (s == "PLDI" || s == "PSTI") { if (a[4] == 0) rwBase(1); return changed; }
   if (s == "PLDS" || s == "PSTS") { if (a[4] == 0) rwBase(1); rwBase(2); return changed; }
-  if (s == "VAG") { rwSD(1); rwSD(2); rwSD(3); return changed; }
+  if (s == "VAG") return false;
   if (s == "VBR" || starts("VCI_") || s == "VDUPS" || starts("VDUPS_")) { rwSN(1); return changed; }
   if (s == "VADDS" || starts("VADDS_") || s == "VMULS" || starts("VMULS_") ||
       starts("VMAXS_") || starts("VMINS_") || starts("VAXPY_") ||
@@ -7173,6 +8293,240 @@ static void cleanupVFCode(std::vector<uint8_t>& code) {
       }
     }
 
+    // Pass B2: Intra-basic-block SMOVI CSE.
+    // Deduplicates repeated SMOVI materializations within each straight-line
+    // VF basic block (e.g. multiple SMOVI #32768 before SADD stream setup, or
+    // redundant SMOVI reloads into the same register), using zero insertions.
+    {
+      std::vector<bool> isBbStart(n + 1, false);
+      isBbStart[0] = true;
+      isBbStart[n] = true;
+      for (size_t i = 0; i < n; ++i) {
+        if (isTarget[i]) isBbStart[i] = true;
+        if (eff[i].isCtrl && i + 1 <= n) isBbStart[i + 1] = true;
+        if (vloopEnd[i] >= 0 && static_cast<size_t>(vloopEnd[i]) <= n)
+          isBbStart[static_cast<size_t>(vloopEnd[i])] = true;
+      }
+
+      uint32_t usedRegs = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (!dead[i]) usedRegs |= eff[i].sRead | eff[i].sWrite;
+      }
+
+      auto isFollowedBySmovk = [&](size_t idx, size_t bbEnd, int r) -> bool {
+        for (size_t k = idx + 1; k < bbEnd; ++k) {
+          if (dead[k]) continue;
+          if (insns[k].opcode == "SMOVK" && insns[k].operands[0] == r) return true;
+          if (((eff[k].sRead | eff[k].sWrite) >> r) & 1u) return false;
+        }
+        return false;
+      };
+
+      auto findOverwrite = [&](size_t idx, size_t bbEnd, int r) -> int {
+        for (size_t k = idx + 1; k < bbEnd; ++k) {
+          if (dead[k]) continue;
+          if ((eff[k].sWrite >> r) & 1u) return static_cast<int>(k);
+        }
+        return -1;
+      };
+
+      auto canRewriteSpan = [&](int r, int c, size_t fromIdx, size_t toIdx) -> bool {
+        if (r == c) return false;
+        for (size_t k = fromIdx; k <= toIdx; ++k) {
+          if (dead[k]) continue;
+          if ((eff[k].sWrite >> c) & 1u) return false;
+          if (k < toIdx && ((eff[k].sWrite >> r) & 1u)) return false;
+          if (k == toIdx) {
+            if (!((eff[k].sWrite >> r) & 1u)) return false;
+            if (insns[k].opcode == "SMOVK") return false;
+          }
+          if ((eff[k].sRead >> r) & 1u) {
+            Decoded tmp = insns[k];
+            if (!rewriteVfScalarRead(tmp, r, c)) return false;
+            if ((analyzeVfScalarOp(tmp).sRead >> r) & 1u) return false;
+          }
+        }
+        return true;
+      };
+
+      auto applyRewriteSpan = [&](int r, int c, size_t fromIdx, size_t toIdx) {
+        for (size_t k = fromIdx; k <= toIdx; ++k) {
+          if (dead[k]) continue;
+          if ((eff[k].sRead >> r) & 1u) {
+            if (rewriteVfScalarRead(insns[k], r, c))
+              eff[k] = analyzeVfScalarOp(insns[k]);
+          }
+        }
+      };
+
+      for (size_t bbStart = 0; bbStart < n; ) {
+        size_t bbEnd = bbStart + 1;
+        while (bbEnd < n && !isBbStart[bbEnd]) ++bbEnd;
+
+        // Sub-pass B2a: Group repeated standalone SMOVI values in this BB.
+        struct SmoviOcc {
+          size_t idx;
+          int reg;
+          int overwriteIdx;
+        };
+        std::unordered_map<uint32_t, std::vector<SmoviOcc>> byVal;
+        std::vector<uint32_t> valOrder;
+        for (size_t i = bbStart; i < bbEnd; ++i) {
+          if (dead[i] || insns[i].opcode != "SMOVI") continue;
+          int r = static_cast<int>(insns[i].operands[0]);
+          if (r < 0 || r >= 32) continue;
+          if (isFollowedBySmovk(i, bbEnd, r)) continue;
+          uint32_t val = static_cast<uint32_t>(insns[i].operands[1]) & 0xffffu;
+          auto& vec = byVal[val];
+          if (vec.empty()) valOrder.push_back(val);
+          vec.push_back({i, r, findOverwrite(i, bbEnd, r)});
+        }
+
+        for (uint32_t val : valOrder) {
+          auto& occs = byVal[val];
+          if (occs.size() < 2) continue;
+
+          // Case 1: Try hoisting a later unmodified SMOVI c, #val to occs[0].idx
+          // (zero extra registers; e.g. SMOVI S90, #32768 hoisted above S89..S86).
+          bool hoisted = false;
+          for (size_t t = 1; t < occs.size(); ++t) {
+            if (occs[t].overwriteIdx != -1) continue;
+            int c = occs[t].reg;
+            // Ensure c is neither read nor written in [occs[0].idx, occs[t].idx - 1].
+            bool cBusy = false;
+            for (size_t k = occs[0].idx; k < occs[t].idx; ++k) {
+              if (dead[k]) continue;
+              if (((eff[k].sRead | eff[k].sWrite) >> c) & 1u) {
+                cBusy = true;
+                break;
+              }
+            }
+            if (cBusy) continue;
+            // occs[0] must be rewritable to c so we can repurpose insns[occs[0].idx].
+            if (occs[0].overwriteIdx < 0 ||
+                !canRewriteSpan(occs[0].reg, c, occs[0].idx + 1,
+                                static_cast<size_t>(occs[0].overwriteIdx)))
+              continue;
+            if (!canDelete(occs[t].idx)) continue;
+
+            insns[occs[0].idx].operands[0] = c;
+            eff[occs[0].idx] = analyzeVfScalarOp(insns[occs[0].idx]);
+            applyRewriteSpan(occs[0].reg, c, occs[0].idx + 1,
+                             static_cast<size_t>(occs[0].overwriteIdx));
+            dead[occs[t].idx] = true;
+            anyChanged = true;
+
+            for (size_t p = 1; p < occs.size(); ++p) {
+              if (p == t || dead[occs[p].idx]) continue;
+              if (occs[p].overwriteIdx >= 0 &&
+                  canDelete(occs[p].idx) &&
+                  canRewriteSpan(occs[p].reg, c, occs[p].idx + 1,
+                                 static_cast<size_t>(occs[p].overwriteIdx))) {
+                applyRewriteSpan(occs[p].reg, c, occs[p].idx + 1,
+                                 static_cast<size_t>(occs[p].overwriteIdx));
+                dead[occs[p].idx] = true;
+              }
+            }
+            hoisted = true;
+            break;
+          }
+          if (hoisted) continue;
+
+          // Case 2: All occurrences overwrite their own register; share a free
+          // VF scalar register across >= 2 rewritable occurrences.
+          int freeReg = -1;
+          for (int r = 31; r >= 0; --r) {
+            if (!((usedRegs >> r) & 1u)) {
+              freeReg = r;
+              break;
+            }
+          }
+          if (freeReg >= 0) {
+            std::vector<size_t> elig;
+            for (size_t p = 0; p < occs.size(); ++p) {
+              if (dead[occs[p].idx] || occs[p].overwriteIdx < 0) continue;
+              if (canRewriteSpan(occs[p].reg, freeReg, occs[p].idx + 1,
+                                 static_cast<size_t>(occs[p].overwriteIdx)))
+                elig.push_back(p);
+            }
+            if (elig.size() >= 2) {
+              size_t p0 = elig[0];
+              bool canDelRest = false;
+              for (size_t k = 1; k < elig.size(); ++k)
+                if (canDelete(occs[elig[k]].idx)) { canDelRest = true; break; }
+              if (canDelRest) {
+                usedRegs |= (1u << freeReg);
+                insns[occs[p0].idx].operands[0] = freeReg;
+                eff[occs[p0].idx] = analyzeVfScalarOp(insns[occs[p0].idx]);
+                applyRewriteSpan(occs[p0].reg, freeReg, occs[p0].idx + 1,
+                                 static_cast<size_t>(occs[p0].overwriteIdx));
+                for (size_t k = 1; k < elig.size(); ++k) {
+                  size_t pk = elig[k];
+                  if (!canDelete(occs[pk].idx)) continue;
+                  applyRewriteSpan(occs[pk].reg, freeReg, occs[pk].idx + 1,
+                                   static_cast<size_t>(occs[pk].overwriteIdx));
+                  dead[occs[pk].idx] = true;
+                  anyChanged = true;
+                }
+              }
+            }
+          }
+        }
+
+        // Sub-pass B2b: Sequential forward SMOVI constant tracking within BB.
+        std::array<bool, 32> hasConst{};
+        std::array<uint32_t, 32> constVal{};
+        for (size_t i = bbStart; i < bbEnd; ++i) {
+          if (dead[i]) continue;
+          if (insns[i].opcode == "SMOVI") {
+            int r = static_cast<int>(insns[i].operands[0]);
+            uint32_t val = static_cast<uint32_t>(insns[i].operands[1]) & 0xffffu;
+            if (r >= 0 && r < 32 && !isFollowedBySmovk(i, bbEnd, r)) {
+              if (hasConst[r] && constVal[r] == val && canDelete(i)) {
+                dead[i] = true;
+                anyChanged = true;
+                continue;
+              }
+              int ov = findOverwrite(i, bbEnd, r);
+              if (ov >= 0 && canDelete(i)) {
+                bool reused = false;
+                for (int c = 0; c < 32; ++c) {
+                  if (c != r && hasConst[c] && constVal[c] == val &&
+                      canRewriteSpan(r, c, i + 1, static_cast<size_t>(ov))) {
+                    applyRewriteSpan(r, c, i + 1, static_cast<size_t>(ov));
+                    dead[i] = true;
+                    anyChanged = true;
+                    reused = true;
+                    break;
+                  }
+                }
+                if (reused) continue;
+              }
+              hasConst[r] = true;
+              constVal[r] = val;
+              continue;
+            }
+          }
+          if (insns[i].opcode == "SMOVK" && insns[i].operands[2] == 1) {
+            int r = static_cast<int>(insns[i].operands[0]);
+            if (r >= 0 && r < 32 && hasConst[r]) {
+              constVal[r] = (constVal[r] & 0xffffu) |
+                            ((static_cast<uint32_t>(insns[i].operands[1]) & 0xffffu) << 16);
+              continue;
+            }
+          }
+          uint32_t w = eff[i].sWrite;
+          while (w) {
+            int r = __builtin_ctz(w);
+            w &= w - 1;
+            hasConst[r] = false;
+          }
+        }
+
+        bbStart = bbEnd;
+      }
+    }
+
     // Pass D: Fixed-point dead pure scalar def DCE.
     bool dceChanged = true;
     while (dceChanged) {
@@ -7228,7 +8582,10 @@ static void cleanupVFCode(std::vector<uint8_t>& code) {
       if (bodyEnd <= bodyBegin + 1) continue;
       bool hasNestedCtrl = false;
       for (size_t k = bodyBegin; k < bodyEnd; ++k) {
-        if (eff[k].isCtrl || isTarget[k]) { hasNestedCtrl = true; break; }
+        if ((eff[k].isCtrl && insns[k].opcode != "VLOOPV2") || isTarget[k]) {
+          hasNestedCtrl = true;
+          break;
+        }
       }
       if (hasNestedCtrl) continue;
 
@@ -7383,7 +8740,7 @@ lowerVectorCFG(const llvm::Function& fn, const std::vector<VFWord>& args,
       int64_t stepVal = 0;
       unsigned tc = 0;
     };
-    auto findSmallPureLoop = [](llvm::Function& f) -> SmallLoopMatch {
+    auto findSmallPureLoop = [&options](llvm::Function& f) -> SmallLoopMatch {
       for (auto& bb : f) {
         if (&bb == &f.getEntryBlock()) continue;
         auto* br = llvm::dyn_cast<llvm::BranchInst>(bb.getTerminator());
@@ -7452,6 +8809,26 @@ lowerVectorCFG(const llvm::Function& fn, const std::vector<VFWord>& args,
           if ((bd - iv0) % st != 0 && (pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE)) continue;
           int64_t trips = (bd - iv0 + st - 1) / st;
           if (trips < 2 || trips > 8) continue;
+          bool hasDynChainedMem = false;
+          for (auto& mi : bb) {
+            auto* mc = llvm::dyn_cast<llvm::CallInst>(&mi);
+            if (!mc || !mc->getCalledFunction()) continue;
+            auto mn = mc->getCalledFunction()->getName();
+            bool isL = mn.starts_with("llvm.hivm.vldsx1.");
+            bool isS = mn.starts_with("llvm.hivm.vstsx1.");
+            if (!isL && !isS) continue;
+            auto* g = llvm::dyn_cast<llvm::GetElementPtrInst>(mc->getArgOperand(isL ? 0 : 1));
+            if (g && g->getParent() == &bb && g->getNumIndices() == 1 &&
+                !llvm::isa<llvm::ConstantInt>(g->getOperand(1))) {
+              auto* idxI = llvm::dyn_cast<llvm::Instruction>(g->getOperand(1));
+              auto* innerG = llvm::dyn_cast<llvm::GetElementPtrInst>(g->getPointerOperand());
+              if ((!idxI || idxI->getParent() != &bb) && innerG && innerG->getParent() == &bb) {
+                hasDynChainedMem = true;
+                break;
+              }
+            }
+          }
+          if (hasDynChainedMem) continue;
           bool allowInner = isInner && bb.size() <= 16;
           bool allowPureSmall = (trips <= 4 && nonPhiBody <= 12 && static_cast<unsigned>(trips) * nonPhiBody <= 40);
           if (!allowInner && !allowPureSmall) continue;

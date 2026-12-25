@@ -1113,6 +1113,317 @@ std::optional<MagicDivInfo> computeMagicU(unsigned bits, uint64_t d) {
   return {};
 }
 
+// Fold dense identity/linear switches (common in AscendC ring-buffer event-ID
+// dispatch: `switch (slot) { 0->0, 1->1, ..., 5->5, default: slot==6?6:7 }`,
+// or uniform-intrinsic switches calling `SET.FLAG.REG(src, dst, id)` per case)
+// into branchless `icmp ult + select` arithmetic.
+void foldIdentitySwitches(Function& fn) {
+  auto isPureSpeculatableBlock = [](BasicBlock* bb) -> bool {
+    if (bb->empty()) return false;
+    for (auto& I : *bb) {
+      if (isa<PHINode>(&I)) return false;
+      if (&I == bb->getTerminator()) continue;
+      if (isa<CallBase>(&I) || I.mayReadOrWriteMemory() || !isSafeToSpeculativelyExecute(&I))
+        return false;
+    }
+    return true;
+  };
+
+  std::vector<SwitchInst*> worklist;
+  for (auto& bb : fn) {
+    if (auto* sw = dyn_cast<SwitchInst>(bb.getTerminator()))
+      if (sw->getNumCases() >= 3 && sw->getCondition()->getType()->isIntegerTy())
+        worklist.push_back(sw);
+  }
+
+  for (SwitchInst* sw : worklist) {
+    BasicBlock* srcBB = sw->getParent();
+    if (!srcBB || srcBB->getTerminator() != sw) continue;
+    Value* cond = sw->getCondition();
+    auto* condTy = dyn_cast<IntegerType>(cond->getType());
+    if (!condTy) continue;
+    BasicBlock* defBB = sw->getDefaultDest();
+    if (!defBB || defBB == srcBB) continue;
+
+    // Pattern A: Cascading PHI-chain switch:
+    //   defaultBB (single pred srcBB, pure ops, br B_1)
+    //   -> B_1 (phi [defVal, defaultBB], [c_{k}, srcBB]; br B_2)
+    //   -> ... -> B_m (finalBB, phi [prevPhi, B_{m-1}], [c_0, srcBB]; ...)
+    bool foldedA = false;
+    if (defBB->getSinglePredecessor() == srcBB && isPureSpeculatableBlock(defBB)) {
+      if (auto* defBr = dyn_cast<BranchInst>(defBB->getTerminator());
+          defBr && defBr->isUnconditional()) {
+        BasicBlock* prev = defBB;
+        BasicBlock* cur = defBr->getSuccessor(0);
+        SmallVector<BasicBlock*, 16> chainBlocks;
+        SmallPtrSet<BasicBlock*, 16> chainSet;
+        std::unordered_map<BasicBlock*, int64_t> blockConstVal;
+        PHINode* prevPhi = nullptr;
+        Value* defVal = nullptr;
+        PHINode* finalPhi = nullptr;
+        BasicBlock* finalBB = nullptr;
+        IntegerType* resTy = nullptr;
+        bool chainOk = true;
+
+        while (cur && cur != srcBB && cur != defBB && !chainSet.count(cur)) {
+          unsigned nPreds = 0;
+          bool hasPrev = false, hasSrc = false;
+          for (BasicBlock* p : predecessors(cur)) {
+            ++nPreds;
+            if (p == prev) hasPrev = true;
+            else if (p == srcBB) hasSrc = true;
+          }
+          if (nPreds != 2 || !hasPrev || !hasSrc) {
+            chainOk = false;
+            break;
+          }
+          PHINode* phi = nullptr;
+          unsigned nPhis = 0;
+          for (auto& p : cur->phis()) {
+            phi = &p;
+            ++nPhis;
+          }
+          if (nPhis != 1 || !phi->getType()->isIntegerTy()) {
+            chainOk = false;
+            break;
+          }
+          if (!resTy) resTy = cast<IntegerType>(phi->getType());
+          else if (phi->getType() != resTy) {
+            chainOk = false;
+            break;
+          }
+          Value* fromPrev = phi->getIncomingValueForBlock(prev);
+          auto* fromSrc = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(srcBB));
+          if (!fromSrc) {
+            chainOk = false;
+            break;
+          }
+          if (!prevPhi) {
+            defVal = fromPrev;
+          } else {
+            if (fromPrev != prevPhi || !prevPhi->hasOneUse()) {
+              chainOk = false;
+              break;
+            }
+          }
+          chainBlocks.push_back(cur);
+          chainSet.insert(cur);
+          blockConstVal[cur] = fromSrc->getSExtValue();
+
+          auto* br = dyn_cast<BranchInst>(cur->getTerminator());
+          Instruction* firstNonPhi = &*cur->getFirstNonPHIIt();
+          if (br && br->isUnconditional() && firstNonPhi == br) {
+            prevPhi = phi;
+            prev = cur;
+            cur = br->getSuccessor(0);
+          } else {
+            finalPhi = phi;
+            finalBB = cur;
+            break;
+          }
+        }
+
+        if (chainOk && finalBB && finalPhi && defVal && resTy &&
+            resTy->getBitWidth() >= condTy->getBitWidth()) {
+          const uint64_t numCases = sw->getNumCases();
+          std::vector<std::optional<int64_t>> mapped(numCases);
+          bool casesOk = true;
+          for (auto& c : sw->cases()) {
+            BasicBlock* dest = c.getCaseSuccessor();
+            auto it = blockConstVal.find(dest);
+            if (it == blockConstVal.end()) {
+              casesOk = false;
+              break;
+            }
+            uint64_t cv = c.getCaseValue()->getZExtValue();
+            if (cv >= numCases || mapped[cv].has_value()) {
+              casesOk = false;
+              break;
+            }
+            mapped[cv] = it->second;
+          }
+          int64_t offset = 0;
+          if (casesOk) {
+            for (uint64_t i = 0; i < numCases; ++i) {
+              if (!mapped[i].has_value()) {
+                casesOk = false;
+                break;
+              }
+              if (i == 0) offset = *mapped[0];
+              else if (*mapped[i] != offset + static_cast<int64_t>(i)) {
+                casesOk = false;
+                break;
+              }
+            }
+          }
+          if (casesOk) {
+            SmallVector<Instruction*, 8> toMove;
+            for (auto& I : *defBB) {
+              if (&I != defBB->getTerminator()) toMove.push_back(&I);
+            }
+            for (Instruction* I : toMove) I->moveBefore(sw->getIterator());
+
+            Value* condExt = cond;
+            if (resTy->getBitWidth() > condTy->getBitWidth())
+              condExt = new ZExtInst(cond, resTy, "sw.zext", sw->getIterator());
+            Value* linVal = condExt;
+            if (offset != 0)
+              linVal = BinaryOperator::CreateAdd(condExt, ConstantInt::get(resTy, offset),
+                                                 "sw.add", sw->getIterator());
+
+            Value* foldedVal = nullptr;
+            if (auto* defSel = dyn_cast<SelectInst>(defVal)) {
+              if (auto* defCmp = dyn_cast<ICmpInst>(defSel->getCondition());
+                  defCmp && defCmp->getPredicate() == ICmpInst::ICMP_EQ) {
+                Value* lhs = defCmp->getOperand(0);
+                auto* rhsC = dyn_cast<ConstantInt>(defCmp->getOperand(1));
+                auto* tC = dyn_cast<ConstantInt>(defSel->getTrueValue());
+                bool sameCond = (lhs == cond) ||
+                                (isa<ZExtInst>(lhs) && cast<ZExtInst>(lhs)->getOperand(0) == cond);
+                if (sameCond && rhsC && tC &&
+                    rhsC->getZExtValue() == numCases &&
+                    tC->getSExtValue() == offset + static_cast<int64_t>(numCases)) {
+                  auto* inRange = new ICmpInst(sw->getIterator(), ICmpInst::ICMP_ULT,
+                                               cond, ConstantInt::get(condTy, numCases + 1),
+                                               "sw.inrange");
+                  foldedVal = SelectInst::Create(inRange, linVal, defSel->getFalseValue(),
+                                                 "sw.fold", sw->getIterator());
+                }
+              }
+            }
+            if (!foldedVal) {
+              auto* inRange = new ICmpInst(sw->getIterator(), ICmpInst::ICMP_ULT,
+                                           cond, ConstantInt::get(condTy, numCases),
+                                           "sw.inrange");
+              foldedVal = SelectInst::Create(inRange, linVal, defVal,
+                                             "sw.fold", sw->getIterator());
+            }
+
+            finalPhi->replaceAllUsesWith(foldedVal);
+            finalPhi->eraseFromParent();
+            BranchInst::Create(finalBB, sw->getIterator());
+            sw->eraseFromParent();
+
+            if (auto* defSel = dyn_cast<SelectInst>(defVal); defSel && defSel->use_empty()) {
+              Value* c = defSel->getCondition();
+              defSel->eraseFromParent();
+              if (auto* ci = dyn_cast<Instruction>(c); ci && ci->use_empty())
+                ci->eraseFromParent();
+            }
+
+            defBB->dropAllReferences();
+            defBB->eraseFromParent();
+            for (size_t i = 0; i + 1 < chainBlocks.size(); ++i) {
+              chainBlocks[i]->dropAllReferences();
+              chainBlocks[i]->eraseFromParent();
+            }
+            MergeBlockIntoPredecessor(finalBB);
+            foldedA = true;
+          }
+        }
+      }
+    }
+    if (foldedA) continue;
+
+    // Pattern B: Uniform single-intrinsic switch (SET.FLAG.REG / WAIT.FLAG.REG).
+    auto extractSingleFlagCall = [&](BasicBlock* bb, BasicBlock*& mergeOut) -> CallInst* {
+      if (!bb || bb == srcBB || bb->getSinglePredecessor() != srcBB) return nullptr;
+      if (!bb->phis().empty()) return nullptr;
+      auto* br = dyn_cast<BranchInst>(bb->getTerminator());
+      if (!br || !br->isUnconditional()) return nullptr;
+      Instruction* first = &bb->front();
+      if (first->getNextNode() != br) return nullptr;
+      auto* call = dyn_cast<CallInst>(first);
+      if (!call || !call->getType()->isVoidTy() || call->hasOperandBundles()) return nullptr;
+      auto* callee = call->getCalledFunction();
+      if (!callee || !callee->isDeclaration()) return nullptr;
+      StringRef name = callee->getName();
+      if (name != "llvm.hivm.SET.FLAG.REG" && name != "llvm.hivm.WAIT.FLAG.REG")
+        return nullptr;
+      if (call->arg_size() != 3 || !call->getArgOperand(2)->getType()->isIntegerTy(64))
+        return nullptr;
+      mergeOut = br->getSuccessor(0);
+      return call;
+    };
+
+    BasicBlock* mergeBB = nullptr;
+    CallInst* defCall = extractSingleFlagCall(defBB, mergeBB);
+    if (!defCall || !mergeBB || !mergeBB->phis().empty()) continue;
+    auto* defIdC = dyn_cast<ConstantInt>(defCall->getArgOperand(2));
+    if (!defIdC) continue;
+
+    const uint64_t numCases = sw->getNumCases();
+    std::vector<std::optional<int64_t>> mapped(numCases);
+    SmallVector<BasicBlock*, 16> caseBlocks;
+    SmallPtrSet<BasicBlock*, 16> seenBlocks;
+    seenBlocks.insert(defBB);
+    bool unifOk = true;
+    for (auto& c : sw->cases()) {
+      BasicBlock* dest = c.getCaseSuccessor();
+      if (!seenBlocks.insert(dest).second) {
+        unifOk = false;
+        break;
+      }
+      BasicBlock* cMerge = nullptr;
+      CallInst* cCall = extractSingleFlagCall(dest, cMerge);
+      if (!cCall || cMerge != mergeBB ||
+          cCall->getCalledFunction() != defCall->getCalledFunction() ||
+          cCall->getArgOperand(0) != defCall->getArgOperand(0) ||
+          cCall->getArgOperand(1) != defCall->getArgOperand(1)) {
+        unifOk = false;
+        break;
+      }
+      auto* idC = dyn_cast<ConstantInt>(cCall->getArgOperand(2));
+      uint64_t cv = c.getCaseValue()->getZExtValue();
+      if (!idC || cv >= numCases || mapped[cv].has_value()) {
+        unifOk = false;
+        break;
+      }
+      mapped[cv] = idC->getSExtValue();
+      caseBlocks.push_back(dest);
+    }
+    int64_t offset = 0;
+    if (unifOk) {
+      for (uint64_t i = 0; i < numCases; ++i) {
+        if (!mapped[i].has_value()) {
+          unifOk = false;
+          break;
+        }
+        if (i == 0) offset = *mapped[0];
+        else if (*mapped[i] != offset + static_cast<int64_t>(i)) {
+          unifOk = false;
+          break;
+        }
+      }
+    }
+    if (!unifOk) continue;
+
+    auto* i64Ty = Type::getInt64Ty(fn.getContext());
+    Value* condExt = cond;
+    if (condTy->getBitWidth() < 64)
+      condExt = new ZExtInst(cond, i64Ty, "sw.zext", sw->getIterator());
+    Value* linVal = condExt;
+    if (offset != 0)
+      linVal = BinaryOperator::CreateAdd(condExt, ConstantInt::get(i64Ty, offset),
+                                         "sw.add", sw->getIterator());
+    auto* inRange = new ICmpInst(sw->getIterator(), ICmpInst::ICMP_ULT,
+                                 cond, ConstantInt::get(condTy, numCases), "sw.inrange");
+    Value* evId = SelectInst::Create(inRange, linVal, defIdC, "sw.evid", sw->getIterator());
+    auto* newCall = cast<CallInst>(defCall->clone());
+    newCall->setArgOperand(2, evId);
+    newCall->insertBefore(sw->getIterator());
+    BranchInst::Create(mergeBB, sw->getIterator());
+    sw->eraseFromParent();
+    defBB->dropAllReferences();
+    defBB->eraseFromParent();
+    for (BasicBlock* cb : caseBlocks) {
+      cb->dropAllReferences();
+      cb->eraseFromParent();
+    }
+    MergeBlockIntoPredecessor(mergeBB);
+  }
+}
+
 void strengthReduceSmallRem(Function& fn) {
   LLVMContext& ctx = fn.getContext();
   Type* i64Ty = Type::getInt64Ty(ctx);
@@ -1682,6 +1993,349 @@ void simplifyFrame(llvm::Function& fn, bool unrollCubeLoops) {
   }
   if (unrollCubeLoops) unrollSmallCubeLoops(fn);
   strengthReduceSmallRem(fn);
+  foldIdentitySwitches(fn);
+}
+
+// Conservative IR Loop Strength Reduction (LSR) for strided L1/L0/UB/GM
+// induction pointers and scaled IV arithmetic inside single-latch innermost
+// loops (gated behind --opt-lsr). Caps promoted PHIs at 4 per inner loop to
+// avoid increasing register pressure or triggering scalar spilling.
+void reduceLoopStrength(llvm::Function& fn) {
+  if (fn.isDeclaration() || fn.size() < 2) return;
+  DominatorTree dom(fn);
+  LoopInfo LI(dom);
+  const DataLayout& DL = fn.getParent()->getDataLayout();
+  auto* i8Ty = Type::getInt8Ty(fn.getContext());
+  auto* i64Ty = Type::getInt64Ty(fn.getContext());
+
+  constexpr size_t maxLSRPerLoopCube = 4;
+  constexpr size_t maxLSRPerLoopVec = 2;
+  const bool isCubeKernel = fn.hasFnAttribute("cube-only-kernel");
+  const size_t maxLSRPerLoop = isCubeKernel ? maxLSRPerLoopCube : maxLSRPerLoopVec;
+
+  auto loops = LI.getLoopsInPreorder();
+  for (Loop* L : loops) {
+    if (!L->isInnermost()) continue;
+    BasicBlock* header = L->getHeader();
+    BasicBlock* latch = L->getLoopLatch();
+    if (!header || !latch) continue;
+
+    // Require a single outside predecessor (preheader) dominating the header.
+    BasicBlock* preheader = L->getLoopPreheader();
+    if (!preheader) {
+      BasicBlock* outside = nullptr;
+      unsigned outCount = 0;
+      for (BasicBlock* pred : predecessors(header)) {
+        if (!L->contains(pred)) {
+          outside = pred;
+          ++outCount;
+        }
+      }
+      if (outCount != 1 || !outside || !dom.dominates(outside, header)) continue;
+      preheader = outside;
+    }
+
+    // Collect simple integer induction variables in the loop header:
+    //   iv = phi i64 [ init, preheader ], [ iv +/- const_step, latch ]
+    std::unordered_map<PHINode*, std::pair<Value*, int64_t>> ivInfo;
+    for (PHINode& phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy(64)) continue;
+      if (phi.getNumIncomingValues() != 2) continue;
+      int preIdx = phi.getBasicBlockIndex(preheader);
+      int latchIdx = phi.getBasicBlockIndex(latch);
+      if (preIdx < 0 || latchIdx < 0) continue;
+      Value* init = phi.getIncomingValue(preIdx);
+      auto* next = dyn_cast<BinaryOperator>(phi.getIncomingValue(latchIdx));
+      if (!next) continue;
+      int64_t step = 0;
+      if (next->getOpcode() == Instruction::Add) {
+        if (next->getOperand(0) == &phi) {
+          if (auto* c = dyn_cast<ConstantInt>(next->getOperand(1)))
+            step = c->getSExtValue();
+        } else if (next->getOperand(1) == &phi) {
+          if (auto* c = dyn_cast<ConstantInt>(next->getOperand(0)))
+            step = c->getSExtValue();
+        }
+      } else if (next->getOpcode() == Instruction::Sub) {
+        if (next->getOperand(0) == &phi) {
+          if (auto* c = dyn_cast<ConstantInt>(next->getOperand(1))) {
+            int64_t v = c->getSExtValue();
+            if (v != INT64_MIN) step = -v;
+          }
+        }
+      }
+      if (step != 0) ivInfo[&phi] = {init, step};
+    }
+    if (ivInfo.empty()) continue;
+
+    auto isLoopInvariant = [&](Value* v) -> bool {
+      if (isa<Constant>(v) || isa<Argument>(v)) return true;
+      if (auto* inst = dyn_cast<Instruction>(v)) {
+        return !L->contains(inst->getParent()) &&
+               dom.dominates(inst->getParent(), preheader);
+      }
+      return false;
+    };
+
+    auto matchScaledIV = [&](Value* v, PHINode*& outIV, int64_t& outScale) -> bool {
+      if (auto* phi = dyn_cast<PHINode>(v)) {
+        if (ivInfo.count(phi)) {
+          outIV = phi;
+          outScale = 1;
+          return true;
+        }
+        return false;
+      }
+      auto* bin = dyn_cast<BinaryOperator>(v);
+      if (!bin || !bin->getType()->isIntegerTy(64)) return false;
+      if (bin->getOpcode() == Instruction::Shl) {
+        auto* phi = dyn_cast<PHINode>(bin->getOperand(0));
+        auto* c = dyn_cast<ConstantInt>(bin->getOperand(1));
+        if (phi && c && ivInfo.count(phi)) {
+          uint64_t sh = c->getZExtValue();
+          if (sh > 0 && sh < 62) {
+            outIV = phi;
+            outScale = int64_t{1} << sh;
+            return true;
+          }
+        }
+      } else if (bin->getOpcode() == Instruction::Mul) {
+        PHINode* phi = dyn_cast<PHINode>(bin->getOperand(0));
+        ConstantInt* c = dyn_cast<ConstantInt>(bin->getOperand(1));
+        if (!phi || !c) {
+          phi = dyn_cast<PHINode>(bin->getOperand(1));
+          c = dyn_cast<ConstantInt>(bin->getOperand(0));
+        }
+        if (phi && c && ivInfo.count(phi)) {
+          int64_t mul = c->getSExtValue();
+          if (mul != 0 && mul != 1 && mul != INT64_MIN) {
+            outIV = phi;
+            outScale = mul;
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    auto safeMulI64 = [](int64_t a, int64_t b, int64_t& out) -> bool {
+      __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b);
+      if (prod < INT64_MIN || prod > INT64_MAX) return false;
+      out = static_cast<int64_t>(prod);
+      return true;
+    };
+
+    struct LsrGroup {
+      bool isGep = false;
+      Value* base = nullptr;
+      PHINode* iv = nullptr;
+      int64_t scaleBytes = 0;  // per-IV-unit multiplier (scale * elemSize)
+      int64_t stride = 0;      // per-iteration increment (step * scaleBytes)
+      Type* type = nullptr;
+      SmallVector<Instruction*, 4> insts;
+      SmallVector<Instruction*, 4> indexOps;
+      int score = 0;
+    };
+
+    std::vector<LsrGroup> groups;
+    auto findOrAddGroup = [&](bool isGep, Value* base, PHINode* iv,
+                              int64_t scaleBytes, int64_t stride,
+                              Type* ty) -> LsrGroup& {
+      for (auto& g : groups) {
+        if (g.isGep == isGep && g.base == base && g.iv == iv &&
+            g.stride == stride && g.type == ty)
+          return g;
+      }
+      groups.push_back(LsrGroup{isGep, base, iv, scaleBytes, stride, ty, {}, {}, 0});
+      return groups.back();
+    };
+
+    SmallPtrSet<Instruction*, 16> matchedGepIdx;
+
+    // Pass 1: Match strided GEPs: gep <elemTy>, <inv_base>, <scaled_iv>
+    for (BasicBlock* bb : L->blocks()) {
+      for (Instruction& inst : *bb) {
+        auto* gep = dyn_cast<GetElementPtrInst>(&inst);
+        if (!gep || gep->getNumIndices() != 1) continue;
+        Value* base = gep->getPointerOperand();
+        if (!isLoopInvariant(base)) continue;
+        Value* idx = gep->getOperand(1);
+        if (!idx->getType()->isIntegerTy(64)) continue;
+        PHINode* iv = nullptr;
+        int64_t scale = 0;
+        if (!matchScaledIV(idx, iv, scale)) continue;
+        unsigned as = gep->getType()->getPointerAddressSpace();
+        if (as == 6) {
+          // Never rewrite UB pointers fed directly to VF calls (CallingConv 999).
+          bool feedsVF = false;
+          for (User* u : gep->users()) {
+            if (auto* c = dyn_cast<CallInst>(u)) {
+              if (c->getCallingConv() == 999 ||
+                  (c->getCalledFunction() && c->getCalledFunction()->getCallingConv() == 999)) {
+                feedsVF = true;
+                break;
+              }
+            }
+          }
+          if (feedsVF) continue;
+        }
+        int64_t elemSize = static_cast<int64_t>(DL.getTypeAllocSize(gep->getSourceElementType()));
+        if (elemSize <= 0) continue;
+        int64_t scaleBytes = 0;
+        if (!safeMulI64(scale, elemSize, scaleBytes)) continue;
+        if (scaleBytes == 1 && isa<ConstantPointerNull>(base)) continue;
+        int64_t step = ivInfo.at(iv).second;
+        int64_t stride = 0;
+        if (!safeMulI64(step, scaleBytes, stride) || stride == 0) continue;
+        auto& g = findOrAddGroup(true, base, iv, scaleBytes, stride, gep->getType());
+        g.insts.push_back(gep);
+        if (auto* idxInst = dyn_cast<Instruction>(idx)) {
+          if (idxInst != iv) {
+            g.indexOps.push_back(idxInst);
+            matchedGepIdx.insert(idxInst);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Match strided integer adds: add i64 <inv_base>, <scaled_iv> (scale > 1)
+    for (BasicBlock* bb : L->blocks()) {
+      for (Instruction& inst : *bb) {
+        auto* bin = dyn_cast<BinaryOperator>(&inst);
+        if (!bin || bin->getOpcode() != Instruction::Add || !bin->getType()->isIntegerTy(64))
+          continue;
+        if (matchedGepIdx.count(bin)) continue;
+        Value* base = nullptr;
+        Value* scaled = nullptr;
+        PHINode* iv = nullptr;
+        int64_t scale = 0;
+        if (isLoopInvariant(bin->getOperand(0)) &&
+            matchScaledIV(bin->getOperand(1), iv, scale) && scale != 1) {
+          base = bin->getOperand(0);
+          scaled = bin->getOperand(1);
+        } else if (isLoopInvariant(bin->getOperand(1)) &&
+                   matchScaledIV(bin->getOperand(0), iv, scale) && scale != 1) {
+          base = bin->getOperand(1);
+          scaled = bin->getOperand(0);
+        } else {
+          continue;
+        }
+        int64_t step = ivInfo.at(iv).second;
+        int64_t stride = 0;
+        if (!safeMulI64(step, scale, stride) || stride == 0) continue;
+        auto& g = findOrAddGroup(false, base, iv, scale, stride, bin->getType());
+        g.insts.push_back(bin);
+        if (auto* idxInst = dyn_cast<Instruction>(scaled)) {
+          if (idxInst != iv) g.indexOps.push_back(idxInst);
+        }
+      }
+    }
+
+    if (groups.empty()) continue;
+
+    // Score and select at most maxLSRPerLoop groups.
+    for (auto& g : groups) {
+      bool baseDeadInLoop = false;
+      if (isa<Instruction>(g.base) || isa<Argument>(g.base)) {
+        SmallPtrSet<Instruction*, 8> grpSet(g.insts.begin(), g.insts.end());
+        baseDeadInLoop = true;
+        for (User* u : g.base->users()) {
+          if (auto* ui = dyn_cast<Instruction>(u)) {
+            if (L->contains(ui->getParent()) && !grpSet.count(ui)) {
+              baseDeadInLoop = false;
+              break;
+            }
+          }
+        }
+      }
+      int64_t absStride = g.stride == INT64_MIN ? INT64_MAX : std::abs(g.stride);
+      bool fitsAddi = absStride <= 4095;
+      bool nonNullBase = !isa<ConstantPointerNull>(g.base);
+      int occ = static_cast<int>(std::min<size_t>(g.insts.size(), 4));
+      // On AIV (vector) kernels, register pressure is often near the 28-reg
+      // ceiling; only allow strictly register-pressure-neutral LSR
+      // (baseDeadInLoop && fitsAddi) so we never trigger scalar spilling.
+      if (!isCubeKernel && !(baseDeadInLoop && fitsAddi)) {
+        g.score = -1;
+      } else {
+        g.score = (baseDeadInLoop ? 100 : 0) + (fitsAddi ? 40 : 0) +
+                  (nonNullBase ? 20 : 0) + occ * 15;
+      }
+    }
+
+    std::vector<size_t> order(groups.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return groups[a].score > groups[b].score;
+    });
+
+    size_t promoted = 0;
+    for (size_t idx : order) {
+      if (promoted >= maxLSRPerLoop) break;
+      auto& g = groups[idx];
+      if (g.score < 0) break;
+      Value* initIV = ivInfo.at(g.iv).first;
+      Instruction* preTerm = preheader->getTerminator();
+      Instruction* latchTerm = latch->getTerminator();
+
+      Value* initVal = nullptr;
+      auto* initC = dyn_cast<ConstantInt>(initIV);
+      if (initC && initC->isZero()) {
+        initVal = g.base;
+      } else {
+        Value* initOff = nullptr;
+        if (initC) {
+          int64_t off = 0;
+          if (!safeMulI64(initC->getSExtValue(), g.scaleBytes, off)) continue;
+          initOff = ConstantInt::get(i64Ty, off);
+        } else if (g.scaleBytes == 1) {
+          initOff = initIV;
+        } else if (g.scaleBytes > 0 && (g.scaleBytes & (g.scaleBytes - 1)) == 0) {
+          unsigned sh = static_cast<unsigned>(__builtin_ctzll(static_cast<uint64_t>(g.scaleBytes)));
+          initOff = BinaryOperator::CreateShl(initIV, ConstantInt::get(i64Ty, sh),
+                                              "lsr.init.shl", preTerm->getIterator());
+        } else {
+          initOff = BinaryOperator::CreateMul(initIV, ConstantInt::get(i64Ty, g.scaleBytes),
+                                              "lsr.init.mul", preTerm->getIterator());
+        }
+        if (g.isGep) {
+          initVal = GetElementPtrInst::Create(i8Ty, g.base, {initOff}, "lsr.init",
+                                              preTerm->getIterator());
+        } else {
+          initVal = BinaryOperator::CreateAdd(g.base, initOff, "lsr.init",
+                                              preTerm->getIterator());
+        }
+      }
+
+      auto* phi = PHINode::Create(g.type, 2, g.isGep ? "lsr.ptr" : "lsr.iv",
+                                  header->begin());
+      phi->addIncoming(initVal, preheader);
+
+      Value* nextVal = nullptr;
+      auto* stepConst = ConstantInt::get(i64Ty, g.stride);
+      if (g.isGep) {
+        nextVal = GetElementPtrInst::Create(i8Ty, phi, {stepConst}, "lsr.next",
+                                            latchTerm->getIterator());
+      } else {
+        nextVal = BinaryOperator::CreateAdd(phi, stepConst, "lsr.next",
+                                            latchTerm->getIterator());
+      }
+      phi->addIncoming(nextVal, latch);
+
+      for (Instruction* oldInst : g.insts) {
+        oldInst->replaceAllUsesWith(phi);
+        oldInst->eraseFromParent();
+      }
+      SmallPtrSet<Instruction*, 8> erasedIdx;
+      for (Instruction* idxOp : g.indexOps) {
+        if (!erasedIdx.count(idxOp) && idxOp->use_empty()) {
+          erasedIdx.insert(idxOp);
+          idxOp->eraseFromParent();
+        }
+      }
+      ++promoted;
+    }
+  }
 }
 
 }  // namespace a5

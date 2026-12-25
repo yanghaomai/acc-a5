@@ -327,25 +327,31 @@ ClassifyResult classifyVectorOp(const Decoded& op, Node& nd) {
     nd.latency = 2;
     return ClassifyResult::Ok;
   }
-  // Unaligned / address-mode vector loads & stores: serialize memory &
-  // implicit uld/ust/am state via isBarrier, while still allowing independent
-  // pure vector ALU ops to interleave.
+  // VAG configures hardware address generators A0..A7 (barrier for VLD/VST).
+  if (s == "VAG") {
+    nd.isBarrier = true;
+    nd.latency = 1;
+    return ClassifyResult::Ok;
+  }
+  // Hardware address-generator vector loads & stores (VLD/VST with A0..A7):
+  // do not mutate base scalar reg or A0..A7; ordered against VAG via VAG's
+  // isBarrier and against each other via isLoad/isStore.
   if (s == "VLD" && a.size() >= 4) {
     addV(nd.vWrite, a[0]);
     if (a[3] == 19 || a[3] == 1) addV(nd.vWrite, a[0] + 1);
-    addBase(nd.sRead, a[1]);
+    addSN(nd.sRead, a[1]);
     nd.isLoad = true;
-    nd.isBarrier = true;
-    nd.latency = 8;
+    nd.unit = Unit::Load;
+    nd.latency = 10;
     return ClassifyResult::Ok;
   }
   if (s == "VST" && a.size() >= 5) {
     addV(nd.vRead, a[0]);
     if (a[4] == 19 || a[4] == 1) addV(nd.vRead, a[0] + 1);
-    addBase(nd.sRead, a[1]);
+    addSN(nd.sRead, a[1]);
     addP(nd.pRead, a[3]);
     nd.isStore = true;
-    nd.isBarrier = true;
+    nd.unit = Unit::Store;
     nd.latency = 2;
     return ClassifyResult::Ok;
   }
@@ -889,7 +895,7 @@ void scheduleStraightLineRange(std::vector<uint8_t>& code,
                                size_t beginWord, size_t endWord,
                                const std::vector<Node>& allNodes,
                                VectorScheduleStats* stats) {
-  constexpr size_t kMaxWindow = 256;
+  constexpr size_t kMaxWindow = 384;
   for (size_t pos = beginWord; pos < endWord; pos += kMaxWindow) {
     size_t stop = std::min(endWord, pos + kMaxWindow);
     if (stop - pos >= 2)

@@ -34,6 +34,17 @@ entry:
   %sum = add i64 %mn, %mx
   store i64 %sum, ptr addrspace(1) %out_i64, align 8
 
+  ; 4. LD.DEV.{u8,u64}.GM, ST.DEV.{u8,u32,u64}, PRELOAD.V300, and INSERT bitfield packing
+  %ld8 = call i64 @llvm.hivm.LD.DEV.u8.GM(ptr addrspace(1) %out_i64, i64 8)
+  %ld64 = call i64 @llvm.hivm.LD.DEV.u64.GM(ptr addrspace(1) %out_i64, i64 16)
+  %lo32 = zext i32 %a to i64
+  %hi_shl = shl i64 %ld64, 32
+  %packed = or i64 %lo32, %hi_shl
+  call void @llvm.hivm.ST.DEV.u8(i64 %ld8, ptr addrspace(1) %out_i64, i64 24)
+  call void @llvm.hivm.ST.DEV.u32(i64 %lo32, ptr addrspace(1) %out_i64, i64 32)
+  call void @llvm.hivm.ST.DEV.u64(i64 %packed, ptr addrspace(1) %out_i64, i64 40)
+  call void @llvm.hivm.PRELOAD.V300(ptr addrspace(1) %out_i64, i64 2)
+
   call void @llvm.hivm.BARRIER(i64 6)
   ret void
 }
@@ -42,6 +53,12 @@ declare i32 @llvm.fshl.i32(i32, i32, i32)
 declare i32 @llvm.fshr.i32(i32, i32, i32)
 declare i64 @llvm.umin.i64(i64, i64)
 declare i64 @llvm.umax.i64(i64, i64)
+declare i64 @llvm.hivm.LD.DEV.u8.GM(ptr addrspace(1), i64)
+declare i64 @llvm.hivm.LD.DEV.u64.GM(ptr addrspace(1), i64)
+declare void @llvm.hivm.ST.DEV.u8(i64, ptr addrspace(1), i64)
+declare void @llvm.hivm.ST.DEV.u32(i64, ptr addrspace(1), i64)
+declare void @llvm.hivm.ST.DEV.u64(i64, ptr addrspace(1), i64)
+declare void @llvm.hivm.PRELOAD.V300(ptr addrspace(1), i64)
 declare void @llvm.hivm.BARRIER(i64)
 
 attributes #0 = { "target-cpu"="dav-c310-vec" }
@@ -76,7 +93,32 @@ def main() -> None:
 
         conv_s322f32 = 0
         cmp_u64 = 0
+        ld_dev_u8 = 0
+        ld_dev_u64 = 0
+        st_dev_u8 = 0
+        st_dev_u32 = 0
+        st_dev_u64 = 0
+        preload = 0
+        insert_op = 0
         for w in words:
+            if (w & 0xFE000000) == 0x1A000000:
+                bty = (w >> 22) & 0x3
+                if bty == 0:
+                    ld_dev_u8 += 1
+                elif bty == 3:
+                    ld_dev_u64 += 1
+            if (w & 0xFF000000) == 0x18000000:
+                bty = (w >> 22) & 0x3
+                if bty == 0:
+                    st_dev_u8 += 1
+                elif bty == 2:
+                    st_dev_u32 += 1
+                elif bty == 3:
+                    st_dev_u64 += 1
+            if (w & 0xFFFE007F) == 0x40280000:
+                preload += 1
+            if (w & 0xFF000E00) == 0x02000C00:
+                insert_op += 1
             # Verify no illegal MIN/MAX with type=1 (bits[23:22]==1)
             if (w & 0xFF00007F) in (0x00000007, 0x00000008):
                 ty = (w >> 22) & 0x3
@@ -103,6 +145,12 @@ def main() -> None:
 
         assert conv_s322f32 >= 2, f"expected >=2 CONV.s322f32 for uitofp i32->f32, got {conv_s322f32}"
         assert cmp_u64 >= 2, f"expected >=2 u64 CMP for umin/umax.i64, got {cmp_u64}"
+        assert ld_dev_u8 >= 1 and ld_dev_u64 >= 1, f"missing LD_DEV u8/u64: {ld_dev_u8}, {ld_dev_u64}"
+        assert st_dev_u8 >= 1 and st_dev_u32 >= 1 and st_dev_u64 >= 1, (
+            f"missing ST_DEV u8/u32/u64: {st_dev_u8}, {st_dev_u32}, {st_dev_u64}"
+        )
+        assert preload >= 1, f"missing PRELOAD instruction: {preload}"
+        assert insert_op >= 1, f"missing INSERT instruction: {insert_op}"
 
 
 if __name__ == "__main__":

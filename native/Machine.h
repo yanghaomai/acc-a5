@@ -49,7 +49,7 @@ void simplify(MachineFunction&, bool reuseCubeDescriptors = false, bool spillSaf
 void prunePrologue(MachineFunction&);
 std::vector<unsigned> rematerializeScalars(MachineFunction&);
 std::vector<unsigned> allocate(const MachineFunction&, bool optRegalloc = false);
-std::vector<unsigned> spillAndAllocate(MachineFunction&, uint64_t& stackFrameSize, bool optRegalloc = false, bool optRegallocSplit = false);
+std::vector<unsigned> spillAndAllocate(MachineFunction&, uint64_t& stackFrameSize, bool optRegalloc = false, bool optRegallocSplit = false, uint64_t* spillBelowOut = nullptr);
 void patchLiterals(MachineFunction&, const std::vector<unsigned>&);
 void prefetchFrameLoads(MachineFunction&, const std::vector<unsigned>&);
 void reuseFrameLoads(MachineFunction&, std::vector<unsigned>&);
@@ -57,6 +57,7 @@ void coalesceScalarCopies(MachineFunction&, const std::vector<unsigned>&);
 void forwardRebuilt(MachineFunction&,const std::vector<unsigned>&);
 void pruneWordExtensions(MachineFunction&, const std::vector<unsigned>&);
 void optimizeScalarPostRA(MachineFunction&, const std::vector<unsigned>&, bool optConstReuse = false, uint64_t spillBase = ~uint64_t(0));
+void pairLdpStp(MachineFunction&, const std::vector<unsigned>&);
 void schedule(MachineFunction&, const std::vector<unsigned>&, bool overlapParams = false);
 Bytes assemble(const MachineFunction&, const std::vector<unsigned>&, bool relaxLongBranches = false);
 }

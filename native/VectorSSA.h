@@ -55,6 +55,7 @@ struct VFOptions {
   bool nestedLoops = false;
   bool foldMemOffsets = false;
   bool optVfCfg = false;
+  bool optVfVag = false;
   unsigned flattenLimit = 65536;
 };
 

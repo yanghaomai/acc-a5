@@ -261,6 +261,50 @@ static void testSafetyMustKeep() {
   }
 }
 
+// 7. --opt-narrow-mte3-bar Phase 3: narrow MTE3-only BAR.ALL before
+//    SET_INTRA_BLOCK.MTE3 / SET_CROSS_CORE.MTE3 / BAR.MTE3, and elide duplicate
+//    BAR.MTE3 after BAR.ALL (strictly opt-in!).
+static void testNarrowMte3Bar() {
+  // 7a. MOV_UB_TO_OUT_ALIGN_V2 -> BAR.ALL -> SET_INTRA_BLOCK.MTE3 -> VF
+  {
+    MachineFunction fn;
+    auto r0 = fn.temp(), r1 = fn.temp();
+    fn.emit("MOV_UB_TO_OUT_ALIGN_V2", {r0, r0, r0, r0});
+    fn.emit("SET_FLAG", {5, 0, r1}); // occupy all MTE3->S IDs so Rule 4 cannot fire
+    fn.emit("BAR", {6});
+    fn.emit("MOVI", {r1, 12});
+    fn.emit("SET_INTRA_BLOCK", {5, r1});
+    fn.emit("VF", {0});
+    fn.emit("END");
+    // Default (narrowMte3Bar=false): must keep BAR.ALL.
+    MachineFunction fnDefault = fn;
+    BarDowngradeStats stDef;
+    downgradeBarAll(fnDefault, &stDef, false);
+    assert(countBarAll(fnDefault) == 1);
+    assert(countBarPipe(fnDefault, 5) == 0);
+    // Opt-in (narrowMte3Bar=true): downgrades BAR.ALL -> BAR.MTE3.
+    BarDowngradeStats stOpt;
+    downgradeBarAll(fn, &stOpt, true);
+    assert(countBarAll(fn) == 0);
+    assert(countBarPipe(fn, 5) == 1);
+  }
+  // 7b. MOV_UB_TO_OUT_ALIGN_V2 -> BAR.ALL -> BAR.MTE3 -> VF
+  {
+    MachineFunction fn;
+    auto r0 = fn.temp(), r1 = fn.temp();
+    fn.emit("MOV_UB_TO_OUT_ALIGN_V2", {r0, r0, r0, r0});
+    fn.emit("SET_FLAG", {5, 0, r1});
+    fn.emit("BAR", {6});
+    fn.emit("BAR", {5});
+    fn.emit("VF", {0});
+    fn.emit("END");
+    BarDowngradeStats stOpt;
+    downgradeBarAll(fn, &stOpt, true);
+    assert(countBarAll(fn) == 0);
+    assert(countBarPipe(fn, 5) == 1); // BAR.ALL -> BAR.MTE3 and duplicate BAR.MTE3 elided!
+  }
+}
+
 int main() {
   testElideRedundant();
   testSinglePipeDowngrade();
@@ -268,6 +312,7 @@ int main() {
   testScalarFlagDowngrade();
   testDoubleBarAllSafety();
   testSafetyMustKeep();
+  testNarrowMte3Bar();
   std::cout << "PipeBarrierOptTest: ALL PASS\n";
   return 0;
 }

@@ -206,6 +206,11 @@ done:
             regs[d] >>= 32
         elif w & 0xffc00fff == 0x02800a00:
             regs[d] = regs[n] & 0xffffffff
+        elif w & 0xff000e00 == 0x02000c00:
+            pos = ((w >> 5) & 15) | (((w >> 22) & 3) << 4)
+            width = (w & 31) + 1
+            mask = ((1 << width) - 1) << pos
+            regs[d] = (regs[d] & ~mask) | ((regs[n] & ((1 << width) - 1)) << pos)
         elif w & 0xffc0007f == 0x00c0000b:
             regs[d] = regs[n] | regs[m]
         elif w & 0xff00007f == 0x0000000a:

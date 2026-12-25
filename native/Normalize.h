@@ -15,5 +15,6 @@ std::string normalizeIR(const std::string& text);
 bool simplifyEmptyTripTest(llvm::Function& fn);
 void simplifyFrame(llvm::Function& fn, bool unrollCubeLoops = true);
 void mergeUbInitializers(llvm::Function& fn);
+void reduceLoopStrength(llvm::Function& fn);
 
 }  // namespace a5

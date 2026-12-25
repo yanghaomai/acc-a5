@@ -290,6 +290,268 @@ static void testWordDemand() {
   }
 }
 
+void testWave2CPasses() {
+  // 1. Known-bits LD_IO.b32 -> ZEROEXT.u32 elision & SHLI+ZEROEXT+SHLI chain folding
+  {
+    MachineFunction fn;
+    auto ptr = fn.temp(), mask = fn.temp(), idx = fn.temp(), tmp = fn.temp();
+    auto val = fn.temp(), ext = fn.temp(), out = fn.temp();
+    fn.emit("MOVI", {mask, 7});
+    fn.emit("AND", {idx, ptr, mask});          // known <= 7
+    fn.emit("SHLI", {idx, 3, 3});              // known <= 56
+    fn.emit("ZEROEXT", {tmp, idx, 2});         // provably no-op!
+    fn.emit("SHLI", {tmp, 2, 3});              // folds with SHLI #3 -> SHLI #5!
+    fn.emit("ADD", {tmp, ptr, tmp});
+    fn.emit("LD_IO", {val, tmp, 0, 2});        // LD_IO.b32 zero-extends
+    fn.emit("ZEROEXT", {ext, val, 2});         // provably no-op!
+    fn.emit("ADD", {out, ext, ptr});
+    fn.emit("END");
+    fn.liveOut = {out};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int zextCnt = 0, shliCnt = 0;
+    bool hasShli5 = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ZEROEXT") ++zextCnt;
+      if (ins.opcode == "SHLI") {
+        ++shliCnt;
+        if (ins.args.size() >= 2 && ins.args[1].value == 5) hasShli5 = true;
+      }
+    }
+    if (zextCnt != 0) throw std::runtime_error("expected 0 ZEROEXT after known-bits pruning");
+    if (shliCnt != 1 || !hasShli5) throw std::runtime_error("expected SHLI #3 + SHLI #2 to fold to SHLI #5");
+  }
+
+  // 2. MIR LICM for loop-invariant PARA_BASE LD_IO and redundant MOV_X2SPR
+  {
+    MachineFunction fn;
+    auto iv = fn.temp(), lim = fn.temp(), sprVal = fn.temp();
+    auto arg = fn.temp(), acc = fn.temp(), e1 = fn.temp(), e2 = fn.temp();
+    fn.emit("MOVI", {iv, 0});
+    fn.emit("MOVI", {lim, 8});
+    fn.emit("MOVI", {sprVal, 16});
+    fn.emit("MOVI", {e1, 99});
+    fn.emit("MOVI", {e2, 42});
+    fn.emit("ADD", {acc, e1, e2}); // e1, e2 die before loop -> free physical reg for LICM
+    fn.label(1);
+    {
+      Instruction ld{"LD_IO", {arg, 0, 64, 3}, ++fn.group};
+      ld.frameArgument = true;
+      fn.body.push_back(std::move(ld));
+    }
+    fn.emit("MOV_X2SPR", {127, sprVal}); // MTE2_NZ_PARA in loop header
+    fn.emit("ADD", {acc, acc, arg});
+    fn.emit("MOV_X2SPR", {127, sprVal}); // duplicate MTE2_NZ_PARA
+    fn.emit("ADDI", {iv, iv, 1});
+    fn.emit("CMP", {iv, lim, 2, 1});
+    fn.jump(1, true);
+    fn.emit("END");
+    fn.liveOut = {acc};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int ldInLoop = 0, sprInLoop = 0, sprTotal = 0;
+    bool inLoop = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "LABEL" && !ins.args.empty() && ins.args[0].value == 1) inLoop = true;
+      if (ins.opcode == "MOV_X2SPR") {
+        ++sprTotal;
+        if (inLoop) ++sprInLoop;
+      }
+      if (ins.opcode == "LD_IO" && inLoop) ++ldInLoop;
+      if (ins.symbolic && ins.args[0].value == 1) inLoop = false;
+    }
+    if (ldInLoop != 0) throw std::runtime_error("expected PARA_BASE LD_IO hoisted out of loop");
+    if (sprInLoop != 0 || sprTotal != 1)
+      throw std::runtime_error("expected loop-invariant MOV_X2SPR hoisted & deduplicated to 1");
+  }
+}
+
+void testLdpStpPairing() {
+  // 1. Pair adjacent and window-separated LD_IO.b64 into LDP.b64 and assemble cleanly.
+  {
+    MachineFunction fn;
+    auto base = fn.temp(), a = fn.temp(), b = fn.temp(), c = fn.temp(), d = fn.temp(), sum = fn.temp();
+    fn.emit("LD_IO", {base, 0, 0, 3});
+    fn.emit("LD_IO", {a, base, 0, 3});
+    fn.emit("ADDI", {sum, base, 1}); // independent ALU op between loads
+    fn.emit("LD_IO", {b, base, 8, 3});
+    fn.emit("LD_IO", {d, base, 24, 3}); // reversed order (+24 then +16)
+    fn.emit("LD_IO", {c, base, 16, 3});
+    fn.emit("ADD", {sum, a, b});
+    fn.emit("ADD", {sum, sum, c});
+    fn.emit("ADD", {sum, sum, d});
+    fn.emit("END");
+    fn.liveOut = {sum};
+    auto regs = allocate(fn);
+    pairLdpStp(fn, regs);
+    int ldpCnt = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "LDP") ++ldpCnt;
+    if (ldpCnt != 2) throw std::runtime_error("expected 2 LDP pairs, got " + std::to_string(ldpCnt));
+    auto bytes = assemble(fn, regs);
+    if (bytes.empty()) throw std::runtime_error("assemble failed for LDP");
+  }
+  // 2. Pair ST_IO.b64 (+0, +8) and ST_IO.b32 (-8, -4) into STP, and do NOT pair
+  //    out-of-range offsets (> 31) or across intervening memory ops.
+  {
+    MachineFunction fn;
+    auto base = fn.temp(), x = fn.temp(), y = fn.temp(), z = fn.temp();
+    fn.emit("LD_IO", {base, 0, 0, 3});
+    fn.emit("MOVI", {x, 1});
+    fn.emit("MOVI", {y, 2});
+    fn.emit("ST_IO", {x, base, 0, 3});
+    fn.emit("ST_IO", {y, base, 8, 3});
+    // Out-of-range (+32, +40) must NOT pair (6-bit signed byte offset max is 31).
+    fn.emit("ST_IO", {x, base, 32, 3});
+    fn.emit("ST_IO", {y, base, 40, 3});
+    // Negative in-range b32 (-8, -4) MUST pair.
+    fn.emit("ST_IO", {x, base, -8, 2});
+    fn.emit("ST_IO", {y, base, -4, 2});
+    // Intervening load blocks pairing.
+    fn.emit("ST_IO", {x, base, 16, 3});
+    fn.emit("LD_IO", {z, base, 0, 3});
+    fn.emit("ST_IO", {y, base, 24, 3});
+    fn.emit("END");
+    fn.liveOut = {z};
+    auto regs = allocate(fn);
+    pairLdpStp(fn, regs);
+    int stpCnt = 0, stIoCnt = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "STP") ++stpCnt;
+      if (ins.opcode == "ST_IO") ++stIoCnt;
+    }
+    if (stpCnt != 2 || stIoCnt != 4)
+      throw std::runtime_error("unexpected STP/ST_IO counts: stp=" + std::to_string(stpCnt) + " st_io=" + std::to_string(stIoCnt));
+    auto bytes = assemble(fn, regs);
+    if (bytes.empty()) throw std::runtime_error("assemble failed for STP");
+  }
+  // 3. Do NOT pair LD_IO when first load overwrites base register (RAW hazard).
+  {
+    MachineFunction fn;
+    auto p = fn.temp(), q = fn.temp();
+    fn.emit("LD_IO", {p, 0, 0, 3});
+    fn.emit("LD_IO", {p, p, 0, 3});
+    fn.emit("LD_IO", {q, p, 8, 3});
+    fn.emit("END");
+    fn.liveOut = {q};
+    auto regs = allocate(fn);
+    pairLdpStp(fn, regs);
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "LDP") throw std::runtime_error("must not pair LD_IO when first load overwrites base");
+  }
+}
+
+void testWave14DPostRAOpts() {
+  // 1. Known-bits through BLOCKID + SHLI + redundant 32-bit AND mask elimination.
+  {
+    MachineFunction fn;
+    auto b = fn.temp(), m = fn.temp(), r = fn.temp();
+    fn.emit("MOV_SPR2X", {b, 1});       // BLOCKID (<= 0xffff)
+    fn.emit("SHLI", {b, 9, 3});         // <= 0x1fffe00
+    fn.emit("MOVI", {m, 0xfe00});
+    fn.emit("MOVK", {m, 0xffff, 1});    // 0xfffffe00
+    fn.emit("AND", {r, b, m});          // no-op!
+    fn.emit("END");
+    fn.liveOut = {r};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "AND" || ins.opcode == "MOVK")
+        throw std::runtime_error("expected redundant 32-bit AND/MOVK on BLOCKID<<9 to be eliminated");
+    }
+  }
+  // 2. Global constant-to-immediate folding: ADD/SUB/MUL/CMP -> ADDI/SUBI/MULI/CMPI.
+  {
+    MachineFunction fn;
+    auto x = fn.temp(), c1 = fn.temp(), c2 = fn.temp(), c3 = fn.temp();
+    auto a = fn.temp(), s = fn.temp(), m = fn.temp(), out = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("MOVI", {c1, 16});
+    fn.emit("MOVI", {c2, 7});
+    fn.emit("MOVI", {c3, 3});
+    fn.emit("ADD", {a, x, c1});
+    fn.emit("SUB", {s, a, c2});
+    fn.emit("MUL", {m, s, c3});
+    fn.emit("CMP", {m, c1, 0, 0});
+    fn.emit("SEL", {out, m, x});
+    fn.emit("END");
+    fn.liveOut = {out};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    bool hasAddi = false, hasSubi = false, hasMuli = false, hasCmpi = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADDI" && ins.args[2].value == 16) hasAddi = true;
+      if (ins.opcode == "SUBI" && ins.args[2].value == 7) hasSubi = true;
+      if (ins.opcode == "MULI" && ins.args[2].value == 3) hasMuli = true;
+      if (ins.opcode == "CMPI" && ins.args[1].value == 16) hasCmpi = true;
+      if (ins.opcode == "MOVI")
+        throw std::runtime_error("expected dead MOVI constants to be eliminated after immediate folding");
+    }
+    if (!hasAddi || !hasSubi || !hasMuli || !hasCmpi)
+      throw std::runtime_error("expected ADD/SUB/MUL/CMP to fold into ADDI/SUBI/MULI/CMPI");
+  }
+  // 3. Redundant X29 spill-slot ST_IO elimination.
+  {
+    MachineFunction fn;
+    auto x = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("ST_IO", {x, 29, 64, 3});
+    fn.emit("ST_IO", {x, 29, 64, 3});
+    fn.emit("END");
+    fn.liveOut = {x};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int stCnt = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "ST_IO") ++stCnt;
+    if (stCnt != 1)
+      throw std::runtime_error("expected duplicate X29 ST_IO to be eliminated, got " + std::to_string(stCnt));
+  }
+  // 4. Local redundant CMPI CSE (and non-elimination when source is modified).
+  {
+    MachineFunction fn;
+    auto x = fn.temp(), a = fn.temp(), b = fn.temp(), r1 = fn.temp(), r2 = fn.temp(), r3 = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("LD_IO", {a, 0, 8, 3});
+    fn.emit("LD_IO", {b, 0, 16, 3});
+    fn.emit("CMPI", {x, 0, 0});
+    fn.emit("SEL", {r1, a, b});
+    fn.emit("CMPI", {x, 0, 0}); // redundant!
+    fn.emit("SEL", {r2, b, a});
+    fn.emit("ADDI", {x, x, 1}); // modifies x
+    fn.emit("CMPI", {x, 0, 0}); // NOT redundant!
+    fn.emit("SEL", {r3, r1, r2});
+    fn.emit("END");
+    fn.liveOut = {r1, r2, r3};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int cmpiCnt = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "CMPI") ++cmpiCnt;
+    if (cmpiCnt != 2)
+      throw std::runtime_error("expected exactly 2 CMPIs after CSE, got " + std::to_string(cmpiCnt));
+  }
+  // 5. ADDI Xd, Xs, #0; SHLI Xd, #1 -> ADD Xd, Xs, Xs when Xs remains live.
+  {
+    MachineFunction fn;
+    auto x = fn.temp(), y = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("ADDI", {y, x, 0});
+    fn.emit("SHLI", {y, 1, 3});
+    fn.emit("END");
+    fn.liveOut = {x, y};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    bool hasAdd = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADD" && ins.args.size() == 3) hasAdd = true;
+      if (ins.opcode == "SHLI" || ins.opcode == "ADDI")
+        throw std::runtime_error("expected ADDI #0 + SHLI #1 to fold into ADD Xd, Xs, Xs");
+    }
+    if (!hasAdd) throw std::runtime_error("expected ADD Xd, Xs, Xs from ADDI #0 + SHLI #1");
+  }
+}
+
 int main() {
   testWordDemand();
   testParameterOverlap();
@@ -298,6 +560,9 @@ int main() {
   testBranches();
   testLabelBarrier();
   testLoopRegisters();
+  testWave2CPasses();
+  testLdpStpPairing();
+  testWave14DPostRAOpts();
   std::mt19937 random(0x310);
   std::mt19937 widths(0x32);
   unsigned folded = 0;
@@ -356,5 +621,67 @@ int main() {
   }
   if (!changed) throw std::runtime_error("no scheduling exercised");
   if (!folded) throw std::runtime_error("no random word extensions eliminated");
+
+  // Regression test: negative-offset direct X29 spill slots when stackFrameSize > 2040.
+  {
+    MachineFunction fn;
+    std::vector<Operand> live;
+    for (int k = 0; k < 32; ++k) {
+      ++fn.group;
+      auto v = fn.temp();
+      fn.emit("LD_IO", {v, 0, int64_t(k * 8), 3});
+      live.push_back(v);
+    }
+    ++fn.group;
+    auto acc = fn.temp();
+    fn.emit("MOVI", {acc, 0});
+    for (auto v : live) {
+      ++fn.group;
+      fn.emit("ADD", {acc, acc, v});
+    }
+    fn.liveOut = {acc};
+    uint64_t frameSize = 2304;
+    uint64_t spillBelow = 0;
+    auto regs = spillAndAllocate(fn, frameSize, true, true, &spillBelow);
+    if (spillBelow == 0) throw std::runtime_error("expected negative spill slots when frameSize > 2040");
+    bool sawNegSpill = false;
+    for (const auto& ins : fn.body) {
+      if ((ins.opcode == "LD_IO" || ins.opcode == "ST_IO") && ins.args.size() >= 4 &&
+          !ins.args[1].virt && ins.args[1].value == 29 &&
+          !ins.args[2].virt && ins.args[2].value < 0 && ins.args[2].value >= -2048) {
+        sawNegSpill = true;
+      }
+    }
+    if (!sawNegSpill) throw std::runtime_error("expected direct negative-offset X29 LD_IO/ST_IO");
+    if (assemble(fn, regs).empty()) throw std::runtime_error("failed to assemble negative spill slots");
+  }
+
+  // Regression test: enhanced forward dead-src copy coalescing + redundant CFG copy DCE.
+  {
+    MachineFunction fn;
+    auto vSrc = fn.temp();  // phys 8
+    auto vDst = fn.temp();  // phys 9
+    auto vDup = fn.temp();  // phys 10
+    fn.emit("MOVI", {vSrc, 7});
+    fn.emit("ADDI", {vDup, vSrc, 0});
+    fn.emit("ADDI", {vDup, vSrc, 0});  // redundant duplicate copy
+    fn.emit("ADDI", {vDst, vSrc, 0});  // dead-src copy before MOVK -> ZEROEXT into vSrc
+    fn.emit("MOVK", {vDst, 1, 1});
+    fn.emit("ZEROEXT", {vSrc, vDst, 2});
+    fn.emit("ADD", {vSrc, vSrc, vDup});
+    fn.liveOut = {vSrc};
+    std::vector<unsigned> regs = {8, 9, 10};
+    auto want = simulate(fn, regs);
+    optimizeScalarPostRA(fn, regs, true);
+    auto got = simulate(fn, regs);
+    if (want[8] != got[8]) throw std::runtime_error("post-RA copy opt changed result");
+    size_t addi0 = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 && !ins.args[2].virt && ins.args[2].value == 0)
+        ++addi0;
+    }
+    if (addi0 > 1) throw std::runtime_error("expected redundant + dead-src ADDI #0 eliminated");
+  }
+
   std::cout << changed << " rescheduled blocks passed\n";
 }
