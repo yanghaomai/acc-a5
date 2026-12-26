@@ -3183,9 +3183,17 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         }
       } else if (op == "AND" && a.size() == 3) {
         out[dst] = in[reg(a[1])] & in[reg(a[2])];
-      } else if ((op == "OR" || op == "XOR" || op == "MAX" || op == "SEL") &&
+      } else if ((op == "OR" || op == "XOR" || op == "MAX") &&
                  a.size() == 3) {
         out[dst] = in[reg(a[1])] | in[reg(a[2])];
+      } else if (op == "SEL" && a.size() >= 3) {
+        out[dst] = in[reg(a[1])] | in[reg(a[2])];
+      } else if (op == "SIGNEXT" && a.size() == 3 && !a[2].virt &&
+                 a[2].value >= 0 && a[2].value <= 2) {
+        uint64_t posMask = (uint64_t{1} << ((8u << a[2].value) - 1)) - 1;
+        if ((in[reg(a[1])] & ~posMask) == 0) out[dst] = in[reg(a[1])];
+      } else if (op == "SUBI" && a.size() == 3 && !a[2].virt && a[2].value == 0) {
+        out[dst] = in[reg(a[1])];
       } else if (op == "MIN" && a.size() == 3) {
         uint64_t m1 = in[reg(a[1])], m2 = in[reg(a[2])];
         if ((m1 >> 63) == 0 && (m2 >> 63) == 0) {
@@ -3296,12 +3304,15 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
       auto& ins = code[i];
-      if (g.reachable[i] && !g.inCall[i] && ins.opcode == "ZEROEXT" &&
+      if (g.reachable[i] && !g.inCall[i] &&
+          (ins.opcode == "ZEROEXT" || ins.opcode == "SIGNEXT") &&
           ins.args.size() == 3 && ins.args[2].value >= 0 && ins.args[2].value <= 2 &&
           ins.args[0].virt && ins.args[1].virt) {
         unsigned dst = reg(ins.args[0]), src = reg(ins.args[1]);
-        uint64_t full = (uint64_t{1} << (8u << ins.args[2].value)) - 1;
-        if ((knownIn[i][src] & ~full) == 0) {
+        uint64_t okMask = (ins.opcode == "ZEROEXT")
+            ? ((uint64_t{1} << (8u << ins.args[2].value)) - 1)
+            : ((uint64_t{1} << ((8u << ins.args[2].value) - 1)) - 1);
+        if ((knownIn[i][src] & ~okMask) == 0) {
           if (dst == src) continue;
           ins.opcode = "ADDI";
           ins.args[2] = Operand(0);
@@ -3440,7 +3451,8 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         }
         if (a[0].virt) {
           unsigned sr = reg(a[0]);
-          if (out[sr].kind == 4 || out[sr].kind == 5) out[sr] = Avail{3, uint64_t(sOff), a[3].value};
+          if (out[sr].kind == 4 || out[sr].kind == 5 || out[sr].kind == 7 || out[sr].kind == 8)
+            out[sr] = Avail{3, uint64_t(sOff), a[3].value};
         }
       } else if (op == "ST" || op == "ST_IO" || op == "ST_DEV" || op == "STI_IO_B32") {
         for (unsigned r = 1; r <= 28; ++r)
@@ -3457,6 +3469,8 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             for (unsigned r = 1; r <= 28; ++r)
               if (out[r].kind == 3 || out[r].kind == 6) out[r] = kBot;
           }
+          for (unsigned r = 1; r <= 28; ++r)
+            if ((out[r].kind == 7 || out[r].kind == 8) && out[r].v1 == wr) out[r] = kBot;
         }
       if (g.inCall[i] || op == "VF" || a.empty() || !a[0].virt) return out;
 
@@ -3495,9 +3509,19 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
                  prev[dst].kind == 1 && a[1].value >= 0 && a[1].value < 64) {
         out[dst] = Avail{1, prev[dst].v1 >> unsigned(a[1].value), 0};
       } else if (op == "ZEROEXT" && a.size() == 3 && a[1].virt &&
-                 a[2].value >= 0 && a[2].value <= 2 && prev[reg(a[1])].kind == 1) {
-        uint64_t m = (uint64_t{1} << (8u << a[2].value)) - 1;
-        out[dst] = Avail{1, prev[reg(a[1])].v1 & m, 0};
+                 !a[2].virt && a[2].value >= 0 && a[2].value <= 2) {
+        unsigned src = reg(a[1]);
+        if (prev[src].kind == 1) {
+          uint64_t m = (uint64_t{1} << (8u << a[2].value)) - 1;
+          out[dst] = Avail{1, prev[src].v1 & m, 0};
+        } else if (src >= 1 && src <= 28) {
+          out[dst] = Avail{8, uint64_t(src), a[2].value};
+        }
+      } else if (op == "SIGNEXT" && a.size() == 3 && a[1].virt && !a[2].virt && a[2].value == 2) {
+        unsigned src = reg(a[1]);
+        if (src >= 1 && src <= 28) {
+          out[dst] = Avail{7, uint64_t(src), 2};
+        }
       } else if (op == "LD_IO" && a.size() == 4 && !a[1].virt) {
         if (ins.frameArgument && a[1].value == 0) {
           out[dst] = Avail{2, uint64_t(a[2].value), a[3].value};
@@ -3541,9 +3565,11 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       return 0;
     };
 
+    std::vector<bool> skipChain(n, false);
     std::vector<Instruction> out;
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
+      if (skipChain[i]) continue;
       auto& ins = code[i];
       const auto& op = ins.opcode;
       const auto& a = ins.args;
@@ -3552,36 +3578,62 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         continue;
       }
       // 1. Redundant MOVI / MOVI+MOVK* constant chain elimination / reuse
+      //    (supports both contiguous and scheduled/interleaved MOVI+MOVK chains in same BB)
       if (op == "MOVI" && a.size() == 2 && a[0].virt && !a[1].virt) {
         unsigned dst = reg(a[0]);
         uint64_t val = uint64_t(a[1].value) & 0xffffULL;
-        size_t end = i + 1;
-        while (end < n && !g.inCall[end] && code[end].opcode == "MOVK" &&
-               code[end].args.size() == 3 && code[end].args[0].virt &&
-               reg(code[end].args[0]) == dst &&
-               code[end].args[2].value >= 0 && code[end].args[2].value <= 3) {
-          unsigned sh = 16u * unsigned(code[end].args[2].value);
-          val = (val & ~(0xffffULL << sh)) |
-                ((uint64_t(code[end].args[1].value) & 0xffffULL) << sh);
-          ++end;
+        std::vector<size_t> chain{i};
+        for (size_t j = i + 1; j < n; ++j) {
+          if (skipChain[j] || g.inCall[j]) break;
+          const auto& cj = code[j];
+          const auto& cop = cj.opcode;
+          if (cj.symbolic || cop == "LABEL" || cop == "END" ||
+              cop == "PC_TABLE" || cop == "VF" || cop.rfind("JUMP", 0) == 0)
+            break;
+          if (cop == "MOVK" && cj.args.size() == 3 && cj.args[0].virt &&
+              !cj.args[1].virt && !cj.args[2].virt &&
+              reg(cj.args[0]) == dst &&
+              cj.args[2].value >= 0 && cj.args[2].value <= 3) {
+            unsigned sh = 16u * unsigned(cj.args[2].value);
+            val = (val & ~(0xffffULL << sh)) |
+                  ((uint64_t(cj.args[1].value) & 0xffffULL) << sh);
+            chain.push_back(j);
+            continue;
+          }
+          Effects ej = effects(cop);
+          bool touchesDst = false;
+          for (unsigned u = 0; u < cj.args.size(); ++u) {
+            if ((ej.regs & (1u << u)) && reg(cj.args[u]) == dst) {
+              touchesDst = true;
+              break;
+            }
+          }
+          if (touchesDst) break;
         }
+        auto markChain = [&]() {
+          for (size_t idx : chain) skipChain[idx] = true;
+          if (chain.size() >= 2 && chain.back() != i + chain.size() - 1) {
+            for (size_t m = i + 1; m <= chain.back(); ++m)
+              availIn[m][dst] = kBot;
+          }
+        };
         Avail target{1, val, 0};
         if (availIn[i][dst] == target) {
-          i = end - 1;
+          markChain();
           continue;
         }
-        if (end - i >= 2) {
+        if (chain.size() >= 2) {
           unsigned k = findReg(availIn[i], target, dst);
           if (k != 0) {
             Instruction mv = std::move(ins);
             mv.opcode = "ADDI";
             mv.args = {mv.args[0], Operand::reg(physToVirt[k]), Operand(0)};
             out.push_back(std::move(mv));
-            i = end - 1;
+            markChain();
             continue;
           }
           if (optConstReuse) {
-            const size_t chainLen = end - i;
+            const size_t chainLen = chain.size();
             // Helper: check if (a ^ b) differs in exactly one 16-bit halfword.
             auto singleDiffHW = [](uint64_t a, uint64_t b) -> int {
               uint64_t diff = a ^ b;
@@ -3604,7 +3656,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
                 delta.opcode = "ADDI";
                 delta.args = {delta.args[0], Operand::reg(physToVirt[rk]), int64_t(val - vk)};
                 out.push_back(std::move(delta));
-                i = end - 1;
+                markChain();
                 replaced = true;
                 break;
               }
@@ -3613,7 +3665,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
                 delta.opcode = "SUBI";
                 delta.args = {delta.args[0], Operand::reg(physToVirt[rk]), int64_t(vk - val)};
                 out.push_back(std::move(delta));
-                i = end - 1;
+                markChain();
                 replaced = true;
                 break;
               }
@@ -3624,7 +3676,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
                   patch.opcode = "MOVK";
                   patch.args = {patch.args[0], int64_t((val >> (16 * hw)) & 0xffffULL), int64_t(hw)};
                   out.push_back(std::move(patch));
-                  i = end - 1;
+                  markChain();
                   replaced = true;
                   break;
                 }
@@ -3641,7 +3693,7 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
                   unsigned grp = ins.group;
                   out.push_back({"ADDI", {dstOp, Operand::reg(physToVirt[rk]), Operand(0)}, grp});
                   out.push_back({"MOVK", {dstOp, int64_t((val >> (16 * hw)) & 0xffffULL), int64_t(hw)}, grp});
-                  i = end - 1;
+                  markChain();
                   replaced = true;
                   break;
                 }
@@ -3698,6 +3750,35 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         Avail target{3, uint64_t(a[2].value), a[3].value};
         if (availIn[i][reg(a[0])] == target) continue;
       }
+      // 2d. Redundant SIGNEXT.s32 / ZEROEXT elimination & CSE across CFG
+      if (op == "SIGNEXT" && a.size() == 3 && a[0].virt && a[1].virt &&
+          !a[2].virt && a[2].value == 2) {
+        unsigned dst = reg(a[0]), src = reg(a[1]);
+        Avail target{7, uint64_t(src), 2};
+        if (availIn[i][dst] == target) continue;
+        if (dst == src && availIn[i][src].kind == 7 && availIn[i][src].v2 == 2) continue;
+        unsigned k = findReg(availIn[i], target, dst);
+        if (k != 0) {
+          ins.opcode = "ADDI";
+          ins.args = {a[0], Operand::reg(physToVirt[k]), Operand(0)};
+          out.push_back(std::move(ins));
+          continue;
+        }
+      }
+      if (op == "ZEROEXT" && a.size() == 3 && a[0].virt && a[1].virt &&
+          !a[2].virt && a[2].value >= 0 && a[2].value <= 2) {
+        unsigned dst = reg(a[0]), src = reg(a[1]);
+        Avail target{8, uint64_t(src), a[2].value};
+        if (availIn[i][dst] == target) continue;
+        if (dst == src && availIn[i][src].kind == 8 && availIn[i][src].v2 == a[2].value) continue;
+        unsigned k = findReg(availIn[i], target, dst);
+        if (k != 0) {
+          ins.opcode = "ADDI";
+          ins.args = {a[0], Operand::reg(physToVirt[k]), Operand(0)};
+          out.push_back(std::move(ins));
+          continue;
+        }
+      }
       // 3. Algebraic constant folding & immediate strength reduction with known constants
       if (pure(ins)) {
         const auto& st = availIn[i];
@@ -3724,12 +3805,21 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
             ins.args = {a[0], a[2], Operand(int64_t(st[r1].v1))};
           }
         } else if ((op == "OR" || op == "XOR") && a.size() == 3) {
-          if (isZero(reg(a[1]))) {
+          unsigned r1 = reg(a[1]), r2 = reg(a[2]);
+          if (isZero(r1)) {
             ins.opcode = "ADDI";
             ins.args = {a[0], a[2], Operand(0)};
-          } else if (isZero(reg(a[2]))) {
+          } else if (isZero(r2)) {
             ins.opcode = "ADDI";
             ins.args = {a[0], a[1], Operand(0)};
+          } else if (op == "OR" && st[r2].kind == 1 && st[r2].v1 <= 4095ULL &&
+                     (knownIn1c[i][r1] & st[r2].v1) == 0) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[1], Operand(int64_t(st[r2].v1))};
+          } else if (op == "OR" && st[r1].kind == 1 && st[r1].v1 <= 4095ULL &&
+                     (knownIn1c[i][r2] & st[r1].v1) == 0) {
+            ins.opcode = "ADDI";
+            ins.args = {a[0], a[2], Operand(int64_t(st[r1].v1))};
           }
         } else if (op == "SUB" && a.size() == 3) {
           unsigned r2 = reg(a[2]);
@@ -4663,8 +4753,16 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     const size_t n = code.size();
     struct AddInfo {
       bool valid = false;
+      bool scaled = false;
+      unsigned shift = 0;
       Operand baseOp{0}, idxOp{0};
       unsigned baseReg = 0, idxReg = 0;
+    };
+    struct AddiInfo {
+      bool valid = false;
+      Operand baseOp{0};
+      unsigned baseReg = 0;
+      int64_t imm = 0;
     };
     struct ShliInfo {
       bool valid = false;
@@ -4674,20 +4772,25 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       size_t defIdx = 0;
     };
     std::array<AddInfo, 32> addMap{};
+    std::array<AddiInfo, 32> addiMap{};
     std::array<ShliInfo, 32> shliMap{};
     std::vector<bool> erase2d(n, false);
     bool anyErase2d = false;
     auto clearAll = [&]() {
       for (auto& e : addMap) e.valid = false;
+      for (auto& e : addiMap) e.valid = false;
       for (auto& e : shliMap) e.valid = false;
     };
     auto killReg = [&](unsigned w) {
       if (w >= 32) return;
       addMap[w].valid = false;
+      addiMap[w].valid = false;
       shliMap[w].valid = false;
       for (unsigned r = 0; r < 32; ++r) {
         if (addMap[r].valid && (addMap[r].baseReg == w || addMap[r].idxReg == w))
           addMap[r].valid = false;
+        if (addiMap[r].valid && addiMap[r].baseReg == w)
+          addiMap[r].valid = false;
         if (shliMap[r].valid && shliMap[r].srcReg == w)
           shliMap[r].valid = false;
       }
@@ -4700,6 +4803,19 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           op == "PC_TABLE" || op == "VF") {
         clearAll();
         continue;
+      }
+      // 0. Fold ADDI tmp, base, #imm; LD_IO/ST_IO [tmp], #off -> LD_IO/ST_IO [base], #(off + imm)
+      if ((op == "LD_IO" || op == "ST_IO") && !ins.frameArgument &&
+          a.size() >= 4 && a[1].virt && !a[2].virt && !a[3].virt &&
+          (a.size() < 5 || (!a[4].virt && a[4].value == 0))) {
+        unsigned addrR = reg(a[1]);
+        if (addrR < 32 && addiMap[addrR].valid) {
+          int64_t newOff = a[2].value + addiMap[addrR].imm;
+          if (newOff >= -2048 && newOff <= 2047) {
+            a[1] = addiMap[addrR].baseOp;
+            a[2] = Operand(newOff);
+          }
+        }
       }
       // 1. Fold LD_IO/ST_IO [tmp], #0 -> LD/ST [base], idx
       //    Note: A5 LD/ST scales the index register by (1 << btype) bytes:
@@ -4715,7 +4831,13 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           const auto& ai = addMap[addrR];
           bool canFold = false;
           Operand ldBase{0}, ldIdx{0};
-          if (btype == 0) {
+          if (ai.scaled) {
+            if (btype >= 1 && btype <= 3 && ai.shift == unsigned(btype)) {
+              canFold = true;
+              ldBase = ai.baseOp;
+              ldIdx = ai.idxOp;
+            }
+          } else if (btype == 0) {
             canFold = true;
             ldBase = ai.baseOp;
             ldIdx = ai.idxOp;
@@ -4796,15 +4918,35 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
       // Record SHLI from preceding ADDI copy (or self) before updating kills.
       // Check if this instruction is ADDI tmp, src, #0 -> record in shliMap? No, track SHLI directly!
       bool isAdd = (op == "ADD" && a.size() == 3 && a[0].virt && a[1].virt && a[2].virt);
+      bool isAddi = (op == "ADDI" && a.size() == 3 && a[0].virt && a[1].virt && !a[2].virt && a[2].value != 0);
       bool isShli = (op == "SHLI" && a.size() >= 2 && a[0].virt && !a[1].virt &&
                      a[1].value >= 1 && a[1].value < 64 &&
                      (a.size() == 2 || (!a[2].virt && a[2].value == 3)));
       Operand addB{0}, addI{0};
       unsigned addD = 0, addBR = 0, addIR = 0;
+      AddInfo preScaledAdd{};
       if (isAdd) {
         addD = reg(a[0]);
         addB = a[1]; addI = a[2];
         addBR = reg(a[1]); addIR = reg(a[2]);
+        if (addD < 32) {
+          if (addIR < 32 && shliMap[addIR].valid && shliMap[addIR].pos >= 1 && shliMap[addIR].pos <= 3 &&
+              addD != addBR && addD != shliMap[addIR].srcReg) {
+            preScaledAdd = AddInfo{true, true, shliMap[addIR].pos, addB, shliMap[addIR].srcOp, addBR, shliMap[addIR].srcReg};
+          } else if (addBR < 32 && shliMap[addBR].valid && shliMap[addBR].pos >= 1 && shliMap[addBR].pos <= 3 &&
+                     addD != addIR && addD != shliMap[addBR].srcReg) {
+            preScaledAdd = AddInfo{true, true, shliMap[addBR].pos, addI, shliMap[addBR].srcOp, addIR, shliMap[addBR].srcReg};
+          }
+        }
+      }
+      unsigned addiD = 0, addiBR = 0;
+      Operand addiB{0};
+      int64_t addiImm = 0;
+      if (isAddi) {
+        addiD = reg(a[0]);
+        addiB = a[1];
+        addiBR = reg(a[1]);
+        addiImm = a[2].value;
       }
       bool shliFromCopy = false;
       Operand shliSrc{0};
@@ -4827,8 +4969,15 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         if ((e.defs & (1u << j)) || (j == 0 && isRMW(ins.opcode)))
           killReg(reg(a[j]));
       }
-      if (isAdd && addD != addBR && addD != addIR && addD < 32) {
-        addMap[addD] = AddInfo{true, addB, addI, addBR, addIR};
+      if (isAdd && addD < 32) {
+        if (preScaledAdd.valid) {
+          addMap[addD] = preScaledAdd;
+        } else if (addD != addBR && addD != addIR) {
+          addMap[addD] = AddInfo{true, false, 0, addB, addI, addBR, addIR};
+        }
+      }
+      if (isAddi && addiD < 32 && addiD != addiBR && addiBR >= 1 && addiBR <= 28) {
+        addiMap[addiD] = AddiInfo{true, addiB, addiBR, addiImm};
       }
       if (shliFromCopy && shliDstR < 32) {
         shliMap[shliDstR] = ShliInfo{true, shliSrc, shliSrcR, shliPos, i - 1};
@@ -5017,6 +5166,127 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
     };
     recomputeLiveness();
 
+    // 0b. Intra-BB constant register forwarding for single-instruction MOVI:
+    // If MOVI dst, #val duplicates a constant already held in another register k,
+    // and dst's entire live range is within the BB with all uses safely forwardable
+    // to k, rewrite all uses to k so DCE immediately deletes the MOVI (1 -> 0 insns).
+    {
+      struct LocalConst { bool valid = false; uint64_t val = 0; };
+      std::array<LocalConst, 32> lc{};
+      bool anyConstFwd = false;
+      auto isBBEnd = [&](size_t idx) -> bool {
+        const auto& ins = code[idx];
+        const auto& op = ins.opcode;
+        return ins.symbolic || access[idx].barrier || op == "LABEL" || op == "END" ||
+               op == "PC_TABLE" || op == "VF" || op.rfind("JUMP", 0) == 0;
+      };
+      for (size_t i = 0; i < n; ++i) {
+        if (isBBEnd(i)) {
+          for (auto& e : lc) e.valid = false;
+          continue;
+        }
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        if (op == "MOVI" && pure(ins) && !access[i].fixedDef &&
+            a.size() == 2 && a[0].virt && !a[1].virt) {
+          unsigned dst = reg(a[0]);
+          uint64_t val = uint64_t(a[1].value) & 0xffffULL;
+          if (dst >= 1 && dst <= 28 && ((liveAfter(i) >> dst) & 1u)) {
+            bool forwarded = false;
+            for (unsigned k = 1; k <= 28; ++k) {
+              if (k == dst || !lc[k].valid || lc[k].val != val || physToVirt[k] < 0) continue;
+              std::vector<std::pair<size_t, unsigned>> rewrites;
+              bool kClobbered = false;
+              bool ok = true;
+              bool ended = false;
+              for (size_t j = i + 1; j < n; ++j) {
+                if (isBBEnd(j) || access[j].fixedDef) { ok = false; break; }
+                const auto& cj = code[j];
+                const auto& cop = cj.opcode;
+                const auto& ca = cj.args;
+                bool postIncDst = ((cop == "LD" || cop == "ST" || cop == "LD_IO" || cop == "ST_IO") &&
+                                   ca.size() > 4 && ca[4].value != 0 &&
+                                   ca.size() > 1 && reg(ca[1]) == dst);
+                if (postIncDst) { ok = false; break; }
+                if (access[j].read & (1u << dst)) {
+                  if (kClobbered) { ok = false; break; }
+                  if ((access[j].write & (1u << k)) && !pure(cj)) { ok = false; break; }
+                  Effects ej = effects(cop);
+                  bool rmw = isRMW(cop);
+                  for (unsigned u = 0; u < ca.size(); ++u) {
+                    if (!(ej.regs & (1u << u))) continue;
+                    if (reg(ca[u]) != dst) continue;
+                    if ((ej.defs & (1u << u)) || (rmw && u == 0) || !ca[u].virt) {
+                      ok = false;
+                      break;
+                    }
+                    rewrites.push_back({j, u});
+                  }
+                  if (!ok) break;
+                }
+                if (access[j].write & (1u << k)) kClobbered = true;
+                if ((access[j].write & (1u << dst)) || !((liveAfter(j) >> dst) & 1u)) {
+                  ended = true;
+                  break;
+                }
+              }
+              if (ok && ended && !rewrites.empty()) {
+                for (auto [j, u] : rewrites) {
+                  code[j].args[u] = Operand::reg(physToVirt[k]);
+                  Effects ej = effects(code[j].opcode);
+                  uint32_t newRead = 0;
+                  bool rmw = isRMW(code[j].opcode);
+                  for (unsigned idx = 0; idx < code[j].args.size(); ++idx) {
+                    if (!(ej.regs & (1u << idx))) continue;
+                    if (!(ej.defs & (1u << idx)) || (rmw && idx == 0))
+                      newRead |= 1u << reg(code[j].args[idx]);
+                  }
+                  access[j].read = newRead;
+                }
+                lc[dst].valid = false;
+                anyConstFwd = true;
+                forwarded = true;
+                break;
+              }
+            }
+            if (forwarded) continue;
+          }
+        }
+        // Update local constant map after instruction i.
+        auto prevLc = lc;
+        uint32_t wm = access[i].write;
+        for (unsigned w = 1; w <= 28; ++w)
+          if (wm & (1u << w)) lc[w].valid = false;
+        if (!access[i].fixedDef && a.size() >= 2 && a[0].virt) {
+          unsigned dst = reg(a[0]);
+          if (dst >= 1 && dst <= 28) {
+            if (op == "MOVI" && a.size() == 2 && !a[1].virt) {
+              lc[dst] = {true, uint64_t(a[1].value) & 0xffffULL};
+            } else if (op == "MOVK" && a.size() == 3 && !a[1].virt && !a[2].virt &&
+                       a[2].value >= 0 && a[2].value <= 3 && prevLc[dst].valid) {
+              unsigned sh = 16u * unsigned(a[2].value);
+              uint64_t nv = (prevLc[dst].val & ~(0xffffULL << sh)) |
+                            ((uint64_t(a[1].value) & 0xffffULL) << sh);
+              lc[dst] = {true, nv};
+            } else if (op == "ADDI" && a.size() == 3 && a[1].virt && !a[2].virt) {
+              unsigned src = reg(a[1]);
+              if (src >= 1 && src <= 28 && prevLc[src].valid)
+                lc[dst] = {true, prevLc[src].val + uint64_t(a[2].value)};
+            } else if (op == "SUBI" && a.size() == 3 && a[1].virt && !a[2].virt) {
+              unsigned src = reg(a[1]);
+              if (src >= 1 && src <= 28 && prevLc[src].valid)
+                lc[dst] = {true, prevLc[src].val - uint64_t(a[2].value)};
+            }
+          }
+        }
+      }
+      if (anyConstFwd) {
+        changed = true;
+        recomputeLiveness();
+      }
+    }
+
     // 1. Global DCE FIRST (using fresh exact liveness) + Global CFG dead spill-store elimination:
     // delete dead pure ops, dead MOVK/SHLI/SHRI/SBITSET/INSERT, dead frame/X29 loads,
     // dead ADDI X29, dead direct spill-slot ST_IO [X29], #off, and identity copies.
@@ -5106,7 +5376,49 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
           }
         }
       }
+      // Intra-BB exact dead [X29] store overwrite elimination:
+      // If ST_IO [X29], #off, width is followed in the same BB by another ST_IO to the
+      // exact same [X29], #off, width with only pure register ALU ops in between, the
+      // earlier store is provably dead.
+      std::map<std::pair<int64_t, int64_t>, size_t> lastX29Store;
+      for (size_t i = 0; i < n; ++i) {
+        if (erased[i]) continue;
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        if (access[i].barrier || (access[i].write & (1u << 29))) {
+          lastX29Store.clear();
+          continue;
+        }
+        if (op == "ST_IO" && !ins.frameArgument && a.size() >= 4 &&
+            !a[1].virt && a[1].value == 29 && !a[2].virt && !a[3].virt) {
+          auto key = std::make_pair(a[2].value, a[3].value);
+          auto it = lastX29Store.find(key);
+          if (it != lastX29Store.end()) {
+            erased[it->second] = true;
+            anyDCE = true;
+          }
+          // Invalidate any overlapping narrower/wider tracked store on X29.
+          int64_t sOff = a[2].value, sEnd = sOff + (1LL << a[3].value);
+          for (auto mit = lastX29Store.begin(); mit != lastX29Store.end(); ) {
+            int64_t oOff = mit->first.first, oEnd = oOff + (1LL << mit->first.second);
+            if (oOff < sEnd && sOff < oEnd) mit = lastX29Store.erase(mit);
+            else ++mit;
+          }
+          lastX29Store[key] = i;
+          continue;
+        }
+        if (!pure(ins) && !isRMW(op) && op != "CMP" && op != "CMPI" && op != "SEL") {
+          lastX29Store.clear();
+        }
+      }
     }
+    // 1a. Delete identity and forward-redundant copies FIRST (before backward liveness DCE).
+    //     Never combine forward copyIn deletion and backward liveAfter dead-def deletion in
+    //     the same sweep: for `ADDI X9, X11, #0; ...; ADDI X9, X11, #0; SHLI X9, #3`,
+    //     liveAfter marks the first ADDI dead (redefined by the second) while copyIn marks
+    //     the second ADDI redundant (already defined by the first), which would delete BOTH!
+    bool anyRedundantCopy = false;
     for (size_t i = 0; i < n; ++i) {
       if (erased[i] || access[i].barrier || access[i].fixedDef) continue;
       const auto& ins = code[i];
@@ -5117,20 +5429,28 @@ void optimizeScalarPostRA(MachineFunction& fn, const std::vector<unsigned>& regs
         uint8_t cd = copyIn[i][d], cs = copyIn[i][s];
         if (d == s || (!anyCopyProp && (cd == s || (cd >= 1 && cd <= 28 && cd == cs)))) {
           erased[i] = true;
+          anyRedundantCopy = true;
           anyDCE = true;
-          continue;
         }
       }
-      bool deadable = pure(ins) ||
-                      (op == "ADDI" && a.size() == 3 && a[0].virt && !a[1].virt && a[1].value == 29 && !a[2].virt) ||
-                      ((op == "MOVK" || op == "SHLI" || op == "SHRI" || op == "SHL" || op == "SHR" ||
-                        op == "SBITSET0" || op == "SBITSET1" || op == "INSERT" || op == "INSERTI") &&
-                       !a.empty() && a[0].virt) ||
-                      (op == "LD_IO" && a.size() == 4 && a[0].virt && !a[1].virt &&
-                       ((ins.frameArgument && a[1].value == 0) || (!ins.frameArgument && a[1].value == 29)));
-      if (deadable && !(liveAfter(i) & (1u << reg(a[0])))) {
-        erased[i] = true;
-        anyDCE = true;
+    }
+    if (!anyRedundantCopy) {
+      for (size_t i = 0; i < n; ++i) {
+        if (erased[i] || access[i].barrier || access[i].fixedDef) continue;
+        const auto& ins = code[i];
+        const auto& op = ins.opcode;
+        const auto& a = ins.args;
+        bool deadable = pure(ins) ||
+                        (op == "ADDI" && a.size() == 3 && a[0].virt && !a[1].virt && a[1].value == 29 && !a[2].virt) ||
+                        ((op == "MOVK" || op == "SHLI" || op == "SHRI" || op == "SHL" || op == "SHR" ||
+                          op == "SBITSET0" || op == "SBITSET1" || op == "INSERT" || op == "INSERTI") &&
+                         !a.empty() && a[0].virt) ||
+                        (op == "LD_IO" && a.size() == 4 && a[0].virt && !a[1].virt &&
+                         ((ins.frameArgument && a[1].value == 0) || (!ins.frameArgument && a[1].value == 29)));
+        if (deadable && !(liveAfter(i) & (1u << reg(a[0])))) {
+          erased[i] = true;
+          anyDCE = true;
+        }
       }
     }
     if (anyDCE) {

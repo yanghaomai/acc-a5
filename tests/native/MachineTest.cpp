@@ -26,6 +26,7 @@ State simulate(const MachineFunction& fn, const std::vector<unsigned>& regs) {
     else if (op.opcode == "SIGNEXT" && arg(2)==2)
       dst = (uint64_t(uint32_t(arg(1))) ^ 0x80000000ULL) - 0x80000000ULL;
     else if (op.opcode == "MOVK") dst = (dst & 65535) | (arg(1) << 16);
+    else if (op.opcode == "SHLI") dst = dst << arg(1);
     else throw std::runtime_error("unexpected test instruction");
   }
   return x;
@@ -310,16 +311,18 @@ void testWave2CPasses() {
     auto regs = allocate(fn);
     optimizeScalarPostRA(fn, regs, true);
     int zextCnt = 0, shliCnt = 0;
-    bool hasShli5 = false;
+    bool hasShli5 = false, hasIndexedLd = false;
     for (const auto& ins : fn.body) {
       if (ins.opcode == "ZEROEXT") ++zextCnt;
+      if (ins.opcode == "LD") hasIndexedLd = true;
       if (ins.opcode == "SHLI") {
         ++shliCnt;
         if (ins.args.size() >= 2 && ins.args[1].value == 5) hasShli5 = true;
       }
     }
     if (zextCnt != 0) throw std::runtime_error("expected 0 ZEROEXT after known-bits pruning");
-    if (shliCnt != 1 || !hasShli5) throw std::runtime_error("expected SHLI #3 + SHLI #2 to fold to SHLI #5");
+    if (shliCnt != 1 || (!hasShli5 && !hasIndexedLd))
+      throw std::runtime_error("expected SHLI #3 + SHLI #2 to fold to SHLI #5 or scaled LD");
   }
 
   // 2. MIR LICM for loop-invariant PARA_BASE LD_IO and redundant MOV_X2SPR
@@ -681,6 +684,176 @@ int main() {
         ++addi0;
     }
     if (addi0 > 1) throw std::runtime_error("expected redundant + dead-src ADDI #0 eliminated");
+  }
+
+  // Post-RA scalar peepholes: disjoint OR->ADDI, CFG SIGNEXT.s32 CSE, scaled-index RMW ADD->LD,
+  // ADDI displacement fold into LD_IO, and intra-BB dead X29 store overwrite DCE.
+  {
+    // 1. Disjoint OR with known constant -> ADDI
+    MachineFunction fn;
+    auto x = fn.temp(), c1 = fn.temp(), r = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("SHLI", {x, 3, 3});
+    fn.emit("MOVI", {c1, 1});
+    fn.emit("OR", {r, x, c1});
+    fn.emit("END");
+    fn.liveOut = {r};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    bool hasOr = false, hasAddi1 = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "OR") hasOr = true;
+      if (ins.opcode == "ADDI" && ins.args.size() == 3 && !ins.args[2].virt && ins.args[2].value == 1)
+        hasAddi1 = true;
+    }
+    if (hasOr || !hasAddi1) throw std::runtime_error("expected disjoint OR #1 to fold to ADDI #1");
+  }
+  {
+    // 2. Global CFG redundant SIGNEXT.s32 elimination across branch
+    MachineFunction fn;
+    auto x = fn.temp(), sx = fn.temp(), out = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 2});
+    fn.emit("SIGNEXT", {sx, x, 2});
+    fn.emit("CMPI", {sx, 0, 2});
+    fn.jump(1, true);
+    fn.emit("SIGNEXT", {sx, x, 2}); // redundant across fallthrough
+    fn.emit("ADDI", {out, sx, 1});
+    fn.emit("END");
+    fn.label(1);
+    fn.emit("MOVI", {out, 0});
+    fn.emit("END");
+    fn.liveOut = {out};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int sextCnt = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "SIGNEXT") ++sextCnt;
+    if (sextCnt != 1) throw std::runtime_error("expected redundant CFG SIGNEXT.s32 eliminated");
+  }
+  {
+    // 3. ADDI displacement fold into LD_IO + intra-BB dead X29 store overwrite DCE
+    MachineFunction fn;
+    auto base = fn.temp(), tmp = fn.temp(), v1 = fn.temp(), v2 = fn.temp();
+    fn.emit("LD_IO", {base, 0, 0, 3});
+    fn.emit("ADDI", {tmp, base, 16});
+    fn.emit("LD_IO", {v1, tmp, 8, 3});
+    fn.emit("ST_IO", {v1, 29, 400, 3}); // dead overwrite!
+    fn.emit("ZEROEXT", {v2, v1, 2});
+    fn.emit("ST_IO", {v2, 29, 400, 3});
+    fn.emit("END");
+    fn.liveOut = {v2};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int stCnt = 0;
+    bool foldedOff24 = false;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "ST_IO") ++stCnt;
+      if (ins.opcode == "LD_IO" && ins.args.size() >= 3 && ins.args[1].virt &&
+          !ins.args[2].virt && ins.args[2].value == 24)
+        foldedOff24 = true;
+    }
+    if (!foldedOff24) throw std::runtime_error("expected ADDI #16 + LD_IO #8 to fold to LD_IO #24");
+    if (stCnt != 1) throw std::runtime_error("expected dead X29 ST_IO overwrite eliminated");
+  }
+  {
+    // 4. Regression test (fused_indexed_moe hang fix):
+    //    Duplicate ADDI copy separated by a non-clobbering op followed by an RMW (SHLI)
+    //    on the destination MUST NOT delete both copies in the same DCE sweep.
+    MachineFunction fn;
+    auto base = fn.temp(); // phys 10
+    auto idx  = fn.temp(); // phys 11
+    auto dst  = fn.temp(); // phys 9
+    auto val  = fn.temp(); // phys 5
+    fn.emit("MOVI", {base, 100});
+    fn.emit("MOVI", {idx, 7});
+    fn.emit("MOVI", {val, 42});
+    fn.emit("ADDI", {dst, base, 192});   // stale value in X9 before copies
+    fn.emit("ADDI", {dst, idx, 0});      // copy #1: liveAfter says dead (overwritten by copy #2)
+    fn.emit("ADDI", {val, val, 1});      // intervening op
+    fn.emit("ADDI", {dst, idx, 0});      // copy #2: copyIn says redundant (defined by copy #1)
+    fn.emit("SHLI", {dst, 3, 3});        // must shift idx (7 << 3 = 56), NOT stale 292 << 3!
+    fn.emit("ADD", {dst, dst, val});     // 56 + 43 = 99
+    fn.liveOut = {dst};
+    std::vector<unsigned> regs = {10, 11, 9, 5};
+    auto want = simulate(fn, regs);
+    optimizeScalarPostRA(fn, regs, true);
+    auto got = simulate(fn, regs);
+    if (want[9] != got[9] || got[9] != 99)
+      throw std::runtime_error("duplicate ADDI copy + SHLI miscompiled: expected 99, got " +
+                               std::to_string(got[9]));
+  }
+  {
+    // 5. SEL known-bits propagation + SIGNEXT known-bits pruning + ZEROEXT CSE
+    MachineFunction fn;
+    auto x = fn.temp(), c6 = fn.temp(), c7 = fn.temp(), s = fn.temp(),
+         se = fn.temp(), ze1 = fn.temp(), ze2 = fn.temp(), out = fn.temp();
+    fn.emit("LD_IO", {x, 0, 0, 3});
+    fn.emit("MOVI", {c6, 6});
+    fn.emit("MOVI", {c7, 7});
+    fn.emit("CMPI", {x, 0, 0});
+    fn.emit("SEL", {s, c6, c7, 3});
+    fn.emit("SIGNEXT", {se, s, 2});    // redundant: s in {6,7}, bit 31..63 == 0
+    fn.emit("ZEROEXT", {ze1, x, 2});
+    fn.emit("ZEROEXT", {ze2, x, 2});   // redundant CSE with ze1
+    fn.emit("ADD", {out, se, ze1});
+    fn.emit("ADD", {out, out, ze2});
+    fn.emit("END");
+    fn.liveOut = {out};
+    auto regs = allocate(fn);
+    optimizeScalarPostRA(fn, regs, true);
+    int sextCnt = 0, zextCnt = 0;
+    for (const auto& ins : fn.body) {
+      if (ins.opcode == "SIGNEXT") ++sextCnt;
+      if (ins.opcode == "ZEROEXT") ++zextCnt;
+    }
+    if (sextCnt != 0) throw std::runtime_error("expected SEL-bounded SIGNEXT.s32 eliminated");
+    if (zextCnt != 1) throw std::runtime_error("expected duplicate ZEROEXT.u32 CSE'd to 1");
+  }
+  {
+    // 6. Interleaved MOVI+MOVK chain reuse + availIn invalidation safety
+    MachineFunction fn;
+    auto a = fn.temp(); // phys 1
+    auto b = fn.temp(); // phys 2
+    auto c = fn.temp(); // phys 3
+    auto d = fn.temp(); // phys 4
+    fn.emit("MOVI", {a, 0});
+    fn.emit("MOVK", {a, 2049, 2});     // a = 0x0801_0000_0000
+    fn.emit("MOVI", {b, 0});
+    fn.emit("MOVI", {c, 5});           // interleaved between b's MOVI and MOVK
+    fn.emit("MOVK", {b, 2049, 2});     // b = 0x0801_0000_0000 (duplicate of a!)
+    fn.emit("ADD", {d, b, c});
+    fn.liveOut = {d};
+    std::vector<unsigned> regs = {1, 2, 3, 4};
+    auto want = simulate(fn, regs);
+    optimizeScalarPostRA(fn, regs, true);
+    auto got = simulate(fn, regs);
+    if (want[4] != got[4])
+      throw std::runtime_error("interleaved MOVI+MOVK reuse miscompiled");
+    int movkCnt = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "MOVK") ++movkCnt;
+    if (movkCnt != 1) throw std::runtime_error("expected interleaved duplicate MOVI+MOVK eliminated");
+  }
+  {
+    // 7. Intra-BB constant register forwarding for single-instruction MOVI
+    MachineFunction fn;
+    auto a = fn.temp(); // phys 1
+    auto b = fn.temp(); // phys 2
+    auto x = fn.temp(); // phys 3
+    auto y = fn.temp(); // phys 4
+    fn.emit("LD_IO", {x, 0, 0, 3});    // unknown runtime value
+    fn.emit("MOVI", {a, 4096});
+    fn.emit("ADD", {x, x, a});
+    fn.emit("MOVI", {b, 4096});        // duplicates a (still live and unclobbered)
+    fn.emit("ADD", {y, x, b});
+    fn.emit("END");
+    fn.liveOut = {y};
+    std::vector<unsigned> regs = {1, 2, 3, 4};
+    optimizeScalarPostRA(fn, regs, true);
+    int movi4096 = 0;
+    for (const auto& ins : fn.body)
+      if (ins.opcode == "MOVI" && ins.args.size() == 2 && ins.args[1].value == 4096) ++movi4096;
+    if (movi4096 != 1) throw std::runtime_error("expected duplicate MOVI #4096 forwarded and deleted");
   }
 
   std::cout << changed << " rescheduled blocks passed\n";

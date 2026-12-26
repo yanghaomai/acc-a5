@@ -521,6 +521,37 @@ struct Selector {
         fn.emit("XOR", {d, bit, materialize(1)});
         return d;
       }
+      if (auto* cmp = dyn_cast<ICmpInst>(v)) {
+        auto one = materialize(1);
+        auto zero = materialize(0);
+        auto bit = fn.temp();
+        bool inv = emitIntegerCompare(cmp, true);
+        fn.emit("SEL", {bit, inv ? zero : one, inv ? one : zero, 3});
+        return bit;
+      }
+      if (auto* fc = dyn_cast<FCmpInst>(v); fc && fc->getOperand(0)->getType()->isFloatTy()) {
+        auto pred = fc->getPredicate();
+        bool invert = CmpInst::isUnordered(pred);
+        if (invert) pred = CmpInst::getInversePredicate(pred);
+        int cond = -1;
+        switch (pred) {
+          case CmpInst::FCMP_OEQ: cond = 0; break;
+          case CmpInst::FCMP_OLT: cond = 2; break;
+          case CmpInst::FCMP_OGT: cond = 3; break;
+          case CmpInst::FCMP_OGE: cond = 4; break;
+          case CmpInst::FCMP_OLE: cond = 5; break;
+          default: break;
+        }
+        if (cond >= 0) {
+          auto one = materialize(1);
+          auto zero = materialize(0);
+          auto x = value(fc->getOperand(0)), y = value(fc->getOperand(1));
+          auto bit = fn.temp();
+          fn.emit("CMP", {x, y, cond, 2});
+          fn.emit("SEL", {bit, invert ? zero : one, invert ? one : zero, 3});
+          return bit;
+        }
+      }
     }
     auto bit = fn.temp();
     auto done = nextLabel++;
@@ -2231,6 +2262,28 @@ struct Selector {
           values.emplace(choice,dst);
           return;
         }
+        if (optimize) {
+          if (auto* fc = dyn_cast<FCmpInst>(choice->getCondition());
+              fc && fc->getOperand(0)->getType()->isFloatTy() &&
+              !CmpInst::isUnordered(fc->getPredicate())) {
+            int cond = -1;
+            switch (fc->getPredicate()) {
+              case CmpInst::FCMP_OEQ: cond = 0; break;
+              case CmpInst::FCMP_OLT: cond = 2; break;
+              case CmpInst::FCMP_OGT: cond = 3; break;
+              case CmpInst::FCMP_OGE: cond = 4; break;
+              case CmpInst::FCMP_OLE: cond = 5; break;
+              default: break;
+            }
+            if (cond >= 0) {
+              auto x = value(fc->getOperand(0)), y = value(fc->getOperand(1));
+              fn.emit("CMP", {x, y, cond, 2});
+              fn.emit("SEL", {dst, yes, no, 3});
+              values.emplace(choice, dst);
+              return;
+            }
+          }
+        }
         auto done = nextLabel++;
         fn.emit("ADDI",{dst,no,0});
         branchIf(choice->getCondition(),false,done);
@@ -3413,6 +3466,13 @@ struct Selector {
     }
     bool take = true;
     if (first == next) { std::swap(first,second); take = false; }
+    else if (optimize && second != next && !first->phis().empty() && !second->phis().empty() &&
+             labels.at(second) <= labels.at(src) && labels.at(first) > labels.at(src)) {
+      // Prefer placing the backward loop backedge in the fall-through of branchIf
+      // so each loop iteration executes one taken branch instead of two.
+      std::swap(first, second);
+      take = !take;
+    }
     if (first->phis().empty()) {
       branchIf(br.getCondition(),take,labels.at(first));
     } else if (ascendc && optimize && second == next && second->phis().empty() && first != second &&
